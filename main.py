@@ -4,14 +4,12 @@ import argparse
 import json
 import logging
 import os
-import time
-from threading import Thread
 
 from coordinator_client import CoordinatorClient, CoordinatorHTTPError, CoordinatorProtocolError, CoordinatorTransportError
 from runtime_config import RuntimeConfig, mapping, secret
 
 
-def make_agent(client, config, options):
+def make_agent(client, options, projects, worker_id):
     from agent import Agent
     from llm import make_llm
 
@@ -23,22 +21,23 @@ def make_agent(client, config, options):
     if "model" not in options and os.getenv("KOEROS_MODEL"):
         options = {**options, "model": os.environ["KOEROS_MODEL"]}
     llm = make_llm(provider, api_key, options)
-    return Agent(client, llm, config.projects(options.get("projects")))
+    return Agent(client, llm, projects, worker_id=worker_id)
 
 
-def run_agent(agent):
+def run_agent(agent, stop, interval):
     from openai import APIConnectionError, APIStatusError
 
-    while True:
+    while not stop.is_set():
         try:
-            agent.run()
+            if not agent.run_claim(stop):
+                stop.wait(interval)
         except (CoordinatorTransportError, CoordinatorProtocolError, CoordinatorHTTPError, APIConnectionError, APIStatusError) as exc:
-            if isinstance(exc, CoordinatorHTTPError) and not exc.retryable:
+            if isinstance(exc, CoordinatorHTTPError) and not exc.retryable and exc.status != 409:
                 raise
             if isinstance(exc, APIStatusError) and exc.status_code not in (408, 429) and exc.status_code < 500:
                 raise
             logging.warning("外部服务暂不可用，稍后按检查点恢复：%s", exc)
-            time.sleep(2)
+            stop.wait(2)
 
 
 def start(config):
@@ -47,7 +46,15 @@ def start(config):
 
         options = config.worker_settings()
         client = CoordinatorClient(options.pop("url"), options.pop("token"))
-        Worker(client, **options).serve()
+        settings = config.data.get("agent")
+        if settings is None:
+            Worker(client, **options).serve()
+            return
+        settings = mapping(settings, "agent")
+        agent = make_agent(client, settings, options["projects"], options["worker_id"])
+        if "key_env" in settings:
+            options["secret_env"] += (settings["key_env"],)
+        Worker(client, **options).serve(agent_loop=lambda stop: run_agent(agent, stop, options["poll_interval"]))
         return
 
     from coordinator import Coordinator, CoordinatorServer
@@ -59,21 +66,8 @@ def start(config):
     token = options.pop("token")
     with CoordinatorServer((options["host"], options["port"]), coord, token,
                            worker_tokens=options["worker_tokens"]) as server:
-        settings = config.data.get("agent")
         logging.info("中央协调器监听 %s:%s", *server.server_address)
-        if settings is None:
-            server.serve_forever()
-            return
-        local_host = "127.0.0.1" if server.server_address[0] in ("", "0.0.0.0") else server.server_address[0]
-        client = CoordinatorClient(f"http://{local_host}:{server.server_port}", token)
-        agent = make_agent(client, config, mapping(settings, "agent"))
-        thread = Thread(target=server.serve_forever, name="koeros-orchestrator", daemon=True)
-        thread.start()
-        try:
-            run_agent(agent)
-        finally:
-            server.shutdown()
-            thread.join()
+        server.serve_forever()
 
 
 def main(argv=None):

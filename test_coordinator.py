@@ -89,7 +89,7 @@ class CoordinatorTest(unittest.TestCase):
         initial = self.call("load", task_id=task_id)
         self.assertEqual(initial, {
             "task_id": task_id, "project_id": "p", "content": "initial", "history": [], "state": {},
-            "version": 1, "status": "ready", "events": [], "revision": 0,
+            "version": 1, "status": "ready", "events": [], "reports": [], "revision": 0,
             "initial_content": "initial", "initial_criteria": None, "criteria": None,
         })
         self.assertEqual(self.call("tasks"), [task_id])
@@ -213,7 +213,7 @@ class CoordinatorTest(unittest.TestCase):
         self.restart_server(**options)
         absent = {"worker_id": "w", "online": False, "status": "offline", "last_seen": None,
                   "projects": ["p", "q"], "slots": 0, "reported_projects": [],
-                  "reported_running_run_ids": [], "active_runs": []}
+                  "reported_running_run_ids": [], "active_runs": [], "active_agent_claim": None}
         self.assertEqual(self.call("workers"), [{**absent, "worker_id": "backup", "projects": ["p"]}, absent])
         task = self.create()
         self.submit(task, "r", {})

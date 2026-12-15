@@ -48,16 +48,17 @@ Koeros 面向个人项目到中小企业项目，目标是覆盖大多数机器�
 
 - 起点提交 `acc1884` 已把结构化 Skill 接进旧 Loop。[skill.py](./skill.py) 解析 Markdown 开头的 JSON 代码块，按目录索引并披露元数据。[arguments.py](./arguments.py) 提供共享参数校验。[agent.py](./agent.py) 实现 `load_skill` 选择与细化、`call_skill` 调用依赖、`finish_skill` 验收及恢复调用方。当前阶段存于 `state["skill"]`、`skill_id`、`skill_inputs`、`skill_runs`、`skill_fathers`。执行明细已写入调用 ID、父批次 ID、请求、路由码与部分装卸信息。
 - [skills/modeling](./skills/modeling) 的建模分类目录已换成英文。原分析和训练 Skill 仍使用旧授权行、代码中的策略和验收函数，供原型和测试使用。旧式 `abort_skill` 仍存在。结构化 Skill 当前的 `result` 映射既有验收函数，通用产物类和格式契约尚未实现。
-- **当前实际部署仍为中央运行 Agent。** [main.py](./main.py) 在中央配置启用 Agent 时创建模型并启动 Loop。[worker.py](./worker.py) 目前是训练执行节点，有独立心跳线程、后台子进程、结果清单和回执重放。[coordinator.py](./coordinator.py) 已有 SQLite 事务、作业领取和完成接口，但这些领取的是训练作业。Agent 待办领取、归属和专用 Worker Loop 尚未迁移。
-- 旧 Coordinator 仍用 SQLite 保存任务状态、历史、事件和运行账本。[agent.py](./agent.py) 另外写项目下的 `.koeros/logs/`。现成的 `finish_task` 是写最终状态的原型，字段与异步回报契约不同。现有训练回执和等待逻辑已经可用，尚缺显式批次终态汇合、单次续跑派发、状态与三类日志的一致恢复。
-- 提交 `ce68d3b` 完成 Koeros 命名更新。远程为 `git@github.com:wxj1013/koerosAgent.git`，分支 `master`。首次配置按 [README](./readme.md) 使用 `KOEROS_*` 变量，模型 API 仍用 `DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY`。README 的部署架构说明目前对应旧代码，以本交接文档中的目标设计为后续方向。
-- 最近一次代码验证为 31 个测试通过。新增回归测试覆盖依赖调用、细化、验收和恢复调用方入参与权限。测试含本地 HTTP 和真实 Python 子进程，模型调用使用模拟。真实模型、真实机器学习首跑和实际多机部署尚未验证。
+- [main.py](./main.py) 的中央启动入口已只启动协调器。启用 `agent` 的 [worker.py](./worker.py) 在独立线程运行 Agent Loop，心跳和训练子进程继续独立工作。`agent` 配置已从中央示例移到 Worker 示例。
+- [coordinator.py](./coordinator.py) 用 SQLite 事务原子领取 Agent 待办，持久化领取和释放记录，并通过 Worker 令牌和 claim ID 校验归属。进入等待或完成状态时同事务释放。训练结果整批终态后才可再次领取，多个 Worker 竞争时只允许一位接手。当前通过已有任务状态、作业和事件推导待办，仍使用原 SQLite 检查点恢复整个阶段。进程被强制终止时可以用同一 Worker ID 恢复领取，跨 Worker 的失联回收尚未实现。
+- Worker 的 `report_task` 已接通结构化回报和自动释放。协调器在保存时写入核心回报记录及对话中的工具回执。`load` 返回 `reports`，`workers` 显示 `active_agent_claim`。当前分别记本次 Worker 阶段耗时和首次领取至回报的历时。执行明细继续写入 `.koeros/logs/`，新增 Worker、领取 ID 与工具耗时。旧 `finish_task` 保留给旧调用路径。
+- 提交 `ce68d3b` 完成 Koeros 命名更新。远程为 `git@github.com:wxj1013/koerosAgent.git`，分支 `master`。首次配置按 [README](./readme.md) 使用 `KOEROS_*` 变量，模型 API 仍用 `DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY`。
+- 全量 32 个测试通过。覆盖依赖和细化恢复、整批成功与取消混合时的等待、并发领取、其他 Worker 接力和回报写入。集成测试使用本地 HTTP、模拟模型与真实 Python 子进程。真实模型、真实机器学习首跑和实际多机部署尚未验证。
 
 ## 接手顺序
 
-1. 读 [main.py](./main.py)、[coordinator.py](./coordinator.py)、[worker.py](./worker.py) 和 [agent.py](./agent.py)。沿着创建任务、提交训练、领取、完成、继续 Loop 看一遍，确认现有 SQLite 状态与执行日志的读写点。然后先与作者确认独立 Loop 的推进边界、三类日志的最低字段及重建方式、待办领取和释放的事务边界。
-2. 将 LLM 和独立 Loop 移到 Worker，给 Orchestrator 接上线程安全的 Agent 待办队列、原子领取与归属、`Task` 阶段交接。优先验证两个 Worker 不会领到同一待办、异步等待时原 Worker 可以退出、另一 Worker 能恢复相同 Skill 与父链。
-3. 把三类日志接到正常入口，完善异步批次、进度和终态、回报自动落盘与计时、带归属检查的暂停、可扩展产物格式验证。验证整批混合成功、失败和取消也只唤醒一次，回报后补充能关联原日志并创建新待办。
+1. 读 [main.py](./main.py)、[coordinator.py](./coordinator.py)、[worker.py](./worker.py) 和 [agent.py](./agent.py)。从 `agent_claim`、`run_claim`、`submit_run` 到 `report_task` 看一遍。先与作者确认三类日志的最低字段、按需查询与重建方式，再把现有任务检查点演进为日志驱动的 `Task` 投影和接手协议。
+2. 把补充和打回改为关联原任务的新待办。当前 `update` 仍给同一个任务增加要求版本，并且在异步批次完成后才会让新 Worker 领取。继续完善显式批次和进度、带归属检查的暂停、GPU 等待及故障恢复。回收失联的领取前需要设计所有权隔离，防止旧 Worker 同时继续执行。
+3. 补齐三类日志的关联查询和自动记录，完善产物格式类和拒绝路径。运行时仍会拉取整个对话检查点，尚未按需组装。跨机接手测试目前覆盖同一工作空间的训练续跑，待补上嵌套 Skill 父链的进程交接和真实多机验证。
 4. 首个真实任务等上述关键路径可验证后再选。通用简单模型 Skill 由作者编写。多机前先定共享目录访问方式和训练启动协议，然后分别验证并行试验与单次跨节点训练。提示词优化按作者确认的职责和上下文规则实施。
 
 从仓库目录运行测试：

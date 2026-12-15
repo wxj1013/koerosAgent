@@ -8,11 +8,5 @@
   "workers": {
     "node-a": {"projects": ["chess"], "token_env": "KOEROS_NODE_A_TOKEN"},
     "node-b": {"projects": ["chess"], "token_env": "KOEROS_NODE_B_TOKEN"}
-  },
-  "agent": {
-    "provider": "deepseek",
-    "key_env": "DEEPSEEK_API_KEY",
-    "model": "deepseek-reasoner",
-    "projects": {"chess": "../KoerosAgentWs"}
   }
 }

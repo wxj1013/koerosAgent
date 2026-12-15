@@ -35,9 +35,9 @@ are forbidden (403); a claim without a fresh heartbeat returns 409. A finish
 still requires ownership, but does not require a fresh heartbeat. In standalone
 mode (workers=None), no worker allowlist or heartbeat gate is applied and
 monitoring includes workers that have heartbeated or have an active claim.
-If worker_tokens are configured, heartbeat, claim and finish require the
-worker's own bearer token, not the coordinator token. All other operations
-require the coordinator token. Wrong credentials return 401; a valid worker
+If worker_tokens are configured, heartbeat, claim, finish and agent_* operations
+require the worker's own bearer token. All other operations require the
+coordinator token. Wrong credentials return 401; a valid worker
 credential used with another worker_id returns 403. Without worker_tokens the
 coordinator token is shared; worker IDs alone are not separate credentials.
 """
@@ -106,8 +106,24 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     slots INTEGER NOT NULL,
     reported_running_run_ids TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_claims (
+    claim_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    worker_id TEXT NOT NULL,
+    claimed_at REAL NOT NULL,
+    released_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_active_task ON agent_claims(task_id) WHERE released_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS agent_active_worker ON agent_claims(worker_id) WHERE released_at IS NULL;
+CREATE TABLE IF NOT EXISTS task_reports (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    revision INTEGER NOT NULL,
+    report TEXT NOT NULL,
+    PRIMARY KEY (task_id, revision)
+);
 """
-_WORKER_OPERATIONS = frozenset({"heartbeat", "claim", "finish"})
+_AGENT_OPERATIONS = frozenset({"agent_claim", "agent_release", "agent_load", "agent_save", "agent_submit", "agent_runs"})
+_WORKER_OPERATIONS = frozenset({"heartbeat", "claim", "finish"}) | _AGENT_OPERATIONS
 _OPERATIONS = _WORKER_OPERATIONS | {"create", "update", "tasks", "load", "save", "submit", "runs", "workers"}
 _MAX_BODY = 16 * 1024 * 1024
 
@@ -257,7 +273,62 @@ class Coordinator:
             raise APIError(404, "unknown operation")
         if not isinstance(body, dict):
             raise APIError(400, "request body must be a JSON object")
+        if operation in _AGENT_OPERATIONS - {"agent_claim", "agent_release"}:
+            return getattr(self, operation.removeprefix("agent_"))(body, agent=True)
         return getattr(self, operation)(body)
+
+    def agent_claim(self, body):
+        worker_id = _text(body, "worker_id", identifier=True)
+        projects = set(_identifiers(body, "projects"))
+        self._check_worker_projects(worker_id, projects)
+        with self._transaction(write=True) as conn:
+            now = self._clock()
+            heartbeat = conn.execute("SELECT last_seen FROM worker_heartbeats WHERE worker_id = ?",
+                                     (worker_id,)).fetchone()
+            if heartbeat is None or not self._online(now, heartbeat["last_seen"]):
+                raise APIError(409, "worker must send a fresh heartbeat before claiming")
+            # Polling again after a lost response returns the existing claim.
+            claim = conn.execute("""
+                SELECT agent_claims.claim_id, tasks.task_id, tasks.project_id
+                FROM agent_claims JOIN tasks USING (task_id)
+                WHERE worker_id = ? AND released_at IS NULL
+            """, (worker_id,)).fetchone()
+            if claim is not None:
+                return dict(claim) if claim["project_id"] in projects else None
+            candidates = conn.execute("""
+                SELECT task_id, project_id FROM tasks
+                WHERE NOT EXISTS (SELECT 1 FROM agent_claims
+                                  WHERE agent_claims.task_id = tasks.task_id AND released_at IS NULL)
+                  AND (status = 'ready' OR (EXISTS (SELECT 1 FROM events WHERE events.task_id = tasks.task_id)
+                       AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.task_id = tasks.task_id
+                                       AND runs.status != 'finished')))
+                ORDER BY tasks.rowid
+            """)
+            task = next((row for row in candidates if row["project_id"] in projects), None)
+            if task is None:
+                return None
+            claim_id = uuid.uuid4().hex
+            conn.execute("INSERT INTO agent_claims VALUES (?, ?, ?, ?, NULL)",
+                         (claim_id, task["task_id"], worker_id, now))
+            return {**dict(task), "claim_id": claim_id}
+
+    def _agent_claim(self, conn, body, task_id, *, released=False):
+        worker_id = _text(body, "worker_id", identifier=True)
+        claim_id = _text(body, "claim_id", identifier=True)
+        claim = conn.execute("SELECT * FROM agent_claims WHERE claim_id = ? AND task_id = ? AND worker_id = ?",
+                             (claim_id, task_id, worker_id)).fetchone()
+        if claim is None or (not released and claim["released_at"] is not None):
+            raise APIError(409, "task is not claimed by this worker")
+        self._check_worker_projects(worker_id, (self._task(conn, task_id)["project_id"],))
+        return claim
+
+    def agent_release(self, body):
+        task_id = _text(body, "task_id", identifier=True)
+        with self._transaction(write=True) as conn:
+            claim = self._agent_claim(conn, body, task_id, released=True)
+            conn.execute("UPDATE agent_claims SET released_at = ? WHERE claim_id = ? AND released_at IS NULL",
+                         (self._clock(), claim["claim_id"]))
+        return {}
 
     @staticmethod
     def _task(conn, task_id):
@@ -298,9 +369,11 @@ class Coordinator:
                 ORDER BY tasks.rowid
             """)]
 
-    def load(self, body):
+    def load(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         with self._transaction() as conn:
+            if agent:
+                self._agent_claim(conn, body, task_id)
             task = self._task(conn, task_id)
             events = []
             for row in conn.execute("SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,)):
@@ -316,10 +389,12 @@ class Coordinator:
                 "initial_criteria": _loads(task["initial_criteria"]),
                 "history": _loads(task["history"]), "state": _loads(task["state"]),
                 "version": task["version"], "status": task["status"], "events": events,
+                "reports": [_loads(row["report"]) for row in conn.execute(
+                    "SELECT report FROM task_reports WHERE task_id = ? ORDER BY revision", (task_id,))],
                 "revision": task["revision"],
             }
 
-    def save(self, body):
+    def save(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         history = _required(body, "history")
         revision = _integer(_required(body, "revision"), "revision")
@@ -336,6 +411,8 @@ class Coordinator:
         if not isinstance(state, dict):
             raise APIError(400, "state must be an object")
         with self._transaction(write=True) as conn:
+            if agent:
+                claim = self._agent_claim(conn, body, task_id)
             updated = conn.execute("""
                 UPDATE tasks SET history = ?, state = COALESCE(?, state), status = ?, revision = revision + 1
                 WHERE task_id = ? AND revision = ?
@@ -345,9 +422,20 @@ class Coordinator:
                 raise APIError(409, "task revision conflict")
             conn.executemany("DELETE FROM events WHERE task_id = ? AND id = ?",
                              ((task_id, event_id) for event_id in event_ids))
+            final = state.get("final")
+            if agent and status == "done" and isinstance(final, dict) and "objective" in final:
+                now = self._clock()
+                started = conn.execute("SELECT MIN(claimed_at) FROM agent_claims WHERE task_id = ?",
+                                       (task_id,)).fetchone()[0]
+                report = {**final, "worker_id": claim["worker_id"], "claim_id": claim["claim_id"],
+                          "reported_at": now, "elapsed_since_first_claim_seconds": max(0, now - started)}
+                conn.execute("INSERT INTO task_reports VALUES (?, ?, ?)", (task_id, revision + 1, _dumps(report)))
+            if agent and status in ("waiting", "done"):
+                conn.execute("UPDATE agent_claims SET released_at = ? WHERE claim_id = ?",
+                             (self._clock(), claim["claim_id"]))
         return {}
 
-    def submit(self, body):
+    def submit(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         project_id = _text(body, "project_id", identifier=True)
         run_id = _text(body, "run_id", identifier=True)
@@ -357,6 +445,8 @@ class Coordinator:
         target = spec.get("target_worker") if isinstance(spec, dict) else None
         target = _dumps(target) if isinstance(target, str) and target else None
         with self._transaction(write=True) as conn:
+            if agent:
+                self._agent_claim(conn, body, task_id)
             if self._task(conn, task_id)["project_id"] != project_id:
                 raise APIError(409, "project does not match task")
             previous = conn.execute("SELECT task_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
@@ -401,6 +491,9 @@ class Coordinator:
     def workers(self, body):
         with self._transaction() as conn:
             heartbeats = {row["worker_id"]: row for row in conn.execute("SELECT * FROM worker_heartbeats")}
+            agent_claims = {row["worker_id"]: dict(row) for row in conn.execute("""
+                SELECT worker_id, task_id, claim_id, claimed_at FROM agent_claims WHERE released_at IS NULL
+            """)}
             runs = defaultdict(list)
             now = self._clock()
             for row in conn.execute("""
@@ -422,12 +515,13 @@ class Coordinator:
                 online = self._online(now, last_seen)
                 result.append({
                     "worker_id": worker_id, "online": online,
-                    "status": ("busy" if active else "idle") if online else "offline",
+                    "status": ("busy" if active or worker_id in agent_claims else "idle") if online else "offline",
                     "last_seen": last_seen, "projects": [] if configured is None else list(configured[worker_id]),
                     "slots": 0 if heartbeat is None else heartbeat["slots"],
                     "reported_projects": [] if heartbeat is None else _loads(heartbeat["reported_projects"]),
                     "reported_running_run_ids": [] if heartbeat is None else _loads(heartbeat["reported_running_run_ids"]),
                     "active_runs": active,
+                    "active_agent_claim": agent_claims.get(worker_id),
                 })
             return result
 
@@ -488,9 +582,11 @@ class Coordinator:
                          (run["task_id"], "run.finished", _dumps(event)))
         return {}
 
-    def runs(self, body):
+    def runs(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         with self._transaction() as conn:
+            if agent:
+                self._agent_claim(conn, body, task_id)
             self._task(conn, task_id)
             return [_run_record(row) for row in conn.execute(
                 "SELECT * FROM runs WHERE task_id = ? ORDER BY seq", (task_id,))]

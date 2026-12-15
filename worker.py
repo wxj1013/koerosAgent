@@ -291,7 +291,7 @@ class Worker:
         receipt.unlink()
         _sync_directory(self.receipts)
 
-    def serve(self, *, heartbeat=True, stop=None):
+    def serve(self, *, heartbeat=True, stop=None, agent_loop=None):
         """Publish heartbeats even if claim, receipt delivery, or training is blocked."""
         stop = stop if stop is not None else Event()
         if not heartbeat:  # Used only by legacy protocol unit doubles.
@@ -316,11 +316,23 @@ class Worker:
 
         thread = Thread(target=pulse, name="koeros-heartbeat", daemon=True)
         thread.start()
+        agent_thread = None
+        if agent_loop is not None:
+            def run_agent():
+                try:
+                    agent_loop(stop)
+                except Exception as exc:
+                    errors.append(exc)
+
+            agent_thread = Thread(target=run_agent, name="koeros-agent", daemon=True)
+            agent_thread.start()
         try:
             self._serve(online, errors, active, lock, stop)
         finally:
             stop.set()
             thread.join()
+            if agent_thread is not None:
+                agent_thread.join()
 
     def _serve(self, online, errors, active, lock, stop):
         """Replay completed receipts before claiming work; poll with bounded backoff."""

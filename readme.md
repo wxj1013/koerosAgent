@@ -1,6 +1,6 @@
 # Koeros 实验 Agent
 
-每套 Koeros 部署运行 **一个中央协调器（Orchestrator）**，可选在同一个进程里运行一个 Agent；可连接多个独立 Worker。协调器的 SQLite 数据库放本机磁盘，Worker 不直接访问数据库。Python 3.10+；只有启用 Agent 才需要安装 `openai`。
+每套 Koeros 部署运行 **一个中央协调器（Orchestrator）**，可连接多个独立 Worker。协调器调度任务及训练作业，Agent Loop 和模型调用运行在启用 `agent` 的 Worker。协调器的 SQLite 数据库放本机磁盘，Worker 通过 HTTP 访问。需要 Python 3.10+，启用 Agent 的 Worker 还需安装 `openai`。
 
 ## 统一启动
 
@@ -11,16 +11,17 @@ python KoerosAgent/main.py --config KoerosAgent/orchestrator.example.json
 python KoerosAgent/main.py --config KoerosAgent/worker.example.json
 ```
 
-- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `KOEROS_TOKEN`、`KOEROS_NODE_A_TOKEN` 和 `KOEROS_NODE_B_TOKEN`。三个值必须不同；默认 `heartbeat_ttl` 是 15 秒。为 `agent` 配置已有的项目目录、`DEEPSEEK_API_KEY` 并安装 `openai`；只启动协调器和监控时可删去 `agent` 段。
+- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `KOEROS_TOKEN`、`KOEROS_NODE_A_TOKEN` 和 `KOEROS_NODE_B_TOKEN`。三个值必须不同，默认 `heartbeat_ttl` 是 15 秒。升级时把原中央配置的 `agent` 段移到 Worker，项目目录统一使用 Worker 顶层的 `projects`。
 - **Worker** `mode: worker`：填中央 `url`、自己的 `worker_id`、项目在本机的目录和可用并发 `slots`。示例的 `KOEROS_WORKER_TOKEN` **值**必须与中央为 `node-a` 设置的 `KOEROS_NODE_A_TOKEN` 相同。每个正在运行的实例使用不同的 Worker ID；`heartbeat_interval` 默认 3 秒，应明显小于中央 TTL。可用 `device` 字符串设置 CUDA 可见设备，例如 `"0"`。
+- **模型**：Worker 示例启用了 DeepSeek Agent。在 Worker 终端设置 `DEEPSEEK_API_KEY` 并安装 `openai`。删除 Worker 的 `agent` 段即可将它作为纯训练节点。
 - 默认仅监听回环地址。跨机器时可用 VPN、SSH 隧道或 TLS 反代。不要把明文 HTTP 暴露到公网，也不要把令牌值写进配置或提交到 Git。
 
 ### 使用 OpenAI / ChatGPT 系列模型
 
-中央配置的 `agent` 段可以改用 `"provider": "openai"`，例如：
+Worker 配置的 `agent` 段可以改用 `"provider": "openai"`：
 
 ```json
-{"provider":"openai","model":"gpt-4.1","key_env":"OPENAI_API_KEY","projects":{"chess":"../KoerosAgentWs"}}
+{"provider":"openai","model":"gpt-4.1","key_env":"OPENAI_API_KEY"}
 ```
 
 设置 `OPENAI_API_KEY`，填入你的 API 项目可用、支持工具调用的模型 ID。接入的是 OpenAI API，不是 ChatGPT 网页账号或订阅。默认提供商是 `deepseek`。`reasoning_effort` 可选，仅用于支持该参数的模型。
@@ -43,6 +44,7 @@ python KoerosAgent/main.py runs TASK_ID
 | `last_seen`、`slots` | 中央收到的最近心跳时间（UTC Unix 秒；从未上报为 `null`）、最新槽数。 |
 | `projects`、`reported_projects` | 中央允许的项目与 Worker 最近声明的本机项目。 |
 | `active_runs` | 中央仍登记为已领取的作业，含 `run_id`、`task_id`、`project_id` 和领取至今的 `elapsed_seconds`；历史作业无领取时间时为 `null`。 |
+| `active_agent_claim` | 正由该 Worker 推进的 Agent 任务及领取 ID，空闲时为 `null`。 |
 | `reported_running_run_ids` | 最近一次心跳中 Worker 自报的执行作业，可与 `active_runs` 对照。 |
 
 Worker 未在线不能领取新作业。失联不等于运行已经停止，不会自动释放、重派或重跑；已落盘的完成回报可在 Worker 重启后重放。监控查询目前使用中央密钥，尚未实现监控专用只读账号。
@@ -58,7 +60,7 @@ Worker 未在线不能领取新作业。失联不等于运行已经停止，不�
 
 ## 三类记录
 
-- **实验账本**：SQLite；`runs TASK_ID` 查询配置、要求版本、节点、状态、耗时、指标、产物和达标判断。
+- **实验账本**：SQLite。`runs TASK_ID` 查询配置、要求版本、节点、状态、耗时、指标、产物和达标判断。`load TASK_ID` 的 `reports` 字段包含 Worker 提交的目标、结论、下一步和计时。
 - **执行明细**：项目 `.koeros/logs/<task_id>.jsonl`，记录工具调用和事件；完整训练输出单独存放。
 - **对话历史**：SQLite；原始要求、补充、工具回执和运行摘要。Agent 重启后可按工具批次检查点或等待状态恢复。
 

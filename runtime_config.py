@@ -83,6 +83,8 @@ class RuntimeConfig:
 
     def orchestrator_settings(self):
         data = self.data
+        if "agent" in data:
+            raise ValueError("请将 agent 配置移到 Worker")
         workers, worker_tokens = {}, {}
         token = secret(data.get("token_env", "KOEROS_TOKEN"))
         for key, item in mapping(data.get("workers", {}), "workers").items():

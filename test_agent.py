@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent import Agent, SKILL_POLICIES
-from coordinator_client import CoordinatorClient
+from coordinator_client import CoordinatorClient, CoordinatorHTTPError
 from skill import Skills
 from worker import Worker
 
@@ -223,6 +223,62 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(loaded["state"]["criteria"]["threshold"], 0.9)
         self.assertIn("下次用新阈值", loaded["history"][-3]["content"])
         self.assertEqual([run["version"] for run in self.client.call("runs", task_id=self.task_id)], [1, 1])
+
+    def test_worker_claim_handoff_waits_for_full_batch_and_records_report(self):
+        from threading import Event
+
+        (self.project / "train.py").write_text("""import json, os
+from pathlib import Path
+out = Path(os.environ["KOEROS_RUN_DIR"])
+(out / "model.bin").write_bytes(b"model")
+(out / "result.json").write_text(json.dumps({"metrics":{"score":0.7},"artifacts":{"model":"model.bin"}}))
+""", encoding="utf-8")
+        workers = {node: Worker(self.client, node, self.projects, state_dir=self.root / "receipts")
+                   for node in ("node-a", "node-b", "node-c")}
+        for worker in workers.values():
+            worker.heartbeat()
+
+        def claim(node):
+            return self.client.call("agent_claim", worker_id=node, projects=["test"])
+
+        first = claim("node-a")
+        with self.assertRaises(CoordinatorHTTPError) as denied:
+            self.client.call("agent_load", worker_id="node-b", task_id=self.task_id, claim_id=first["claim_id"])
+        self.assertEqual(denied.exception.status, 409)
+        calls = iter([reply(("load_skill", {"name": "modeling/train-evaluate"})), reply(
+            ("submit_run", {"script_path": "train.py", "target_worker": "node-b"}),
+            ("submit_run", {"script_path": "train.py", "target_worker": "node-c"}),
+        )])
+        stop = Event()
+        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects, worker_id="node-a")
+        self.assertTrue(agent.run_claim(stop))
+        self.assertEqual(self.loaded()["status"], "waiting")
+        self.assertIsNone(next(row for row in self.client.call("workers")
+                               if row["worker_id"] == "node-a")["active_agent_claim"])
+        successful = workers["node-b"].claim()
+        result = workers["node-b"].execute(successful)
+        self.assertEqual(result["status"], "succeeded")
+        self.client.call("finish", worker_id="node-b", run_id=successful["run_id"], result=result)
+        self.assertIsNone(claim("node-b"))
+        cancelled = workers["node-c"].claim()
+        self.client.call("finish", worker_id="node-c", run_id=cancelled["run_id"], result={"status": "cancelled"})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = dict(zip(("node-b", "node-c"), pool.map(claim, ("node-b", "node-c"))))
+        owners = [node for node, lease in claims.items() if lease is not None]
+        self.assertEqual(len(owners), 1)
+        calls = iter([reply(("finish_skill", {"evidence": successful["run_id"]})),
+                      reply(("report_task", {"objective": "Test model", "status": 0,
+                                            "conclusion": "Below threshold", "next_step": "Compare models"}))])
+        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects, worker_id=owners[0])
+        self.assertTrue(agent.run_claim(stop))
+        loaded = self.loaded()
+        self.assertEqual(loaded["status"], "done")
+        report, = loaded["reports"]
+        self.assertEqual(report["worker_id"], owners[0])
+        self.assertEqual(report["conclusion"], "Below threshold")
+        self.assertGreaterEqual(report["stage_elapsed_seconds"], 0)
+        self.assertIsNone(claim("node-a"))
 
     def test_worker_result_survives_agent_restart_and_can_be_accepted(self):
         (self.project / "train.py").write_text('''import json, os
