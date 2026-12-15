@@ -79,18 +79,18 @@ class WorkerTests(unittest.TestCase):
         script = self.script('''
             import json, os, sys
             from pathlib import Path
-            assert os.environ.get('METEOR_TOKEN') is None
+            assert os.environ.get('KOEROS_TOKEN') is None
             assert os.environ['OMP_NUM_THREADS'] == '2'
             assert os.environ['CUDA_VISIBLE_DEVICES'] == '7'
-            assert Path.cwd() == Path(os.environ['METEOR_RUN_DIR'])
-            assert (Path(os.environ['METEOR_PROJECT_DIR']) / 'data.txt').read_text() == 'local input'
+            assert Path.cwd() == Path(os.environ['KOEROS_RUN_DIR'])
+            assert (Path(os.environ['KOEROS_PROJECT_DIR']) / 'data.txt').read_text() == 'local input'
             assert sys.argv[1:] == ['an argument with spaces', '--literal&arg']
             Path('model.bin').write_bytes(b'model')
             Path('result.json').write_text(json.dumps({'metrics': {'accuracy': 0.75}, 'artifacts': {'model': 'model.bin'}}))
             print('x' * 200)
             print('stderr marker', file=sys.stderr)
         ''')
-        with patch.dict(os.environ, {"METEOR_TOKEN": "must-not-pass"}):
+        with patch.dict(os.environ, {"KOEROS_TOKEN": "must-not-pass"}):
             result = self.worker().execute(self.lease(
                 args=["an argument with spaces", "--literal&arg"], output_limit=24,
                 cpu_threads=2, script_sha256=hashlib.sha256(script.read_bytes()).hexdigest().upper(),
@@ -197,7 +197,7 @@ class WorkerTests(unittest.TestCase):
 
         with coordinator(respond) as client:
             worker = self.worker(client)
-            with self.assertLogs("MeteorAgent.worker" if __package__ else "worker", "WARNING"):
+            with self.assertLogs(Worker.__module__, "WARNING"):
                 with self.assertRaises(CoordinatorHTTPError) as raised:
                     worker.serve(heartbeat=False)
             self.assertEqual(raised.exception.status, 401)
@@ -212,7 +212,7 @@ class WorkerTests(unittest.TestCase):
             import os, sys, time
             from pathlib import Path
             Path('ready').touch()
-            partner = Path(os.environ['METEOR_PROJECT_DIR']) / 'runs' / sys.argv[1] / 'ready'
+            partner = Path(os.environ['KOEROS_PROJECT_DIR']) / 'runs' / sys.argv[1] / 'ready'
             while not partner.exists():
                 time.sleep(0.02)
             print('Both runs started')

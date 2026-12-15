@@ -1,18 +1,18 @@
-# Meteor 实验 Agent
+# Koeros 实验 Agent
 
-每套 Meteor 部署运行 **一个中央协调器（Orchestrator）**，可选在同一个进程里运行一个 Agent；可连接多个独立 Worker。协调器的 SQLite 数据库放本机磁盘，Worker 不直接访问数据库。Python 3.10+；只有启用 Agent 才需要安装 `openai`。
+每套 Koeros 部署运行 **一个中央协调器（Orchestrator）**，可选在同一个进程里运行一个 Agent；可连接多个独立 Worker。协调器的 SQLite 数据库放本机磁盘，Worker 不直接访问数据库。Python 3.10+；只有启用 Agent 才需要安装 `openai`。
 
 ## 统一启动
 
 从工作区根目录执行。复制或修改 [中央配置示例](<orchestrator.example.json>) 和 [Worker 配置示例](<worker.example.json>)。相对路径以各自配置文件所在目录为准。
 
 ```powershell
-python MeteorAgent/main.py --config MeteorAgent/orchestrator.example.json
-python MeteorAgent/main.py --config MeteorAgent/worker.example.json
+python KoerosAgent/main.py --config KoerosAgent/orchestrator.example.json
+python KoerosAgent/main.py --config KoerosAgent/worker.example.json
 ```
 
-- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `METEOR_TOKEN`、`METEOR_NODE_A_TOKEN` 和 `METEOR_NODE_B_TOKEN`。三个值必须不同；默认 `heartbeat_ttl` 是 15 秒。为 `agent` 配置已有的项目目录、`DEEPSEEK_API_KEY` 并安装 `openai`；只启动协调器和监控时可删去 `agent` 段。
-- **Worker** `mode: worker`：填中央 `url`、自己的 `worker_id`、项目在本机的目录和可用并发 `slots`。示例的 `METEOR_WORKER_TOKEN` **值**必须与中央为 `node-a` 设置的 `METEOR_NODE_A_TOKEN` 相同。每个正在运行的实例使用不同的 Worker ID；`heartbeat_interval` 默认 3 秒，应明显小于中央 TTL。可用 `device` 字符串设置 CUDA 可见设备，例如 `"0"`。
+- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `KOEROS_TOKEN`、`KOEROS_NODE_A_TOKEN` 和 `KOEROS_NODE_B_TOKEN`。三个值必须不同；默认 `heartbeat_ttl` 是 15 秒。为 `agent` 配置已有的项目目录、`DEEPSEEK_API_KEY` 并安装 `openai`；只启动协调器和监控时可删去 `agent` 段。
+- **Worker** `mode: worker`：填中央 `url`、自己的 `worker_id`、项目在本机的目录和可用并发 `slots`。示例的 `KOEROS_WORKER_TOKEN` **值**必须与中央为 `node-a` 设置的 `KOEROS_NODE_A_TOKEN` 相同。每个正在运行的实例使用不同的 Worker ID；`heartbeat_interval` 默认 3 秒，应明显小于中央 TTL。可用 `device` 字符串设置 CUDA 可见设备，例如 `"0"`。
 - 默认仅监听回环地址。跨机器时可用 VPN、SSH 隧道或 TLS 反代。不要把明文 HTTP 暴露到公网，也不要把令牌值写进配置或提交到 Git。
 
 ### 使用 OpenAI / ChatGPT 系列模型
@@ -20,7 +20,7 @@ python MeteorAgent/main.py --config MeteorAgent/worker.example.json
 中央配置的 `agent` 段可以改用 `"provider": "openai"`，例如：
 
 ```json
-{"provider":"openai","model":"gpt-4.1","key_env":"OPENAI_API_KEY","projects":{"chess":"../MeteorAgentWs"}}
+{"provider":"openai","model":"gpt-4.1","key_env":"OPENAI_API_KEY","projects":{"chess":"../KoerosAgentWs"}}
 ```
 
 设置 `OPENAI_API_KEY`，填入你的 API 项目可用、支持工具调用的模型 ID。接入的是 OpenAI API，不是 ChatGPT 网页账号或订阅。默认提供商是 `deepseek`。`reasoning_effort` 可选，仅用于支持该参数的模型。
@@ -28,14 +28,14 @@ python MeteorAgent/main.py --config MeteorAgent/worker.example.json
 ## 监控和任务操作
 
 ```powershell
-python MeteorAgent/main.py workers
-python MeteorAgent/main.py create chess '跑一个基线，记录指标和模型'
-python MeteorAgent/main.py update TASK_ID '补充：用固定验证集'
-python MeteorAgent/main.py load TASK_ID
-python MeteorAgent/main.py runs TASK_ID
+python KoerosAgent/main.py workers
+python KoerosAgent/main.py create chess '跑一个基线，记录指标和模型'
+python KoerosAgent/main.py update TASK_ID '补充：用固定验证集'
+python KoerosAgent/main.py load TASK_ID
+python KoerosAgent/main.py runs TASK_ID
 ```
 
-命令使用 `METEOR_TOKEN` 连接中央，远端可加 `--url`（放在子命令前）。监控平台可调用同一个 `POST /workers`，JSON 请求体为 `{}`，响应是 Worker 列表。未启动过的预配置 Worker 也在列表中；统计 `online: true` 即得到在线数。
+命令使用 `KOEROS_TOKEN` 连接中央，远端可加 `--url`（放在子命令前）。监控平台可调用同一个 `POST /workers`，JSON 请求体为 `{}`，响应是 Worker 列表。未启动过的预配置 Worker 也在列表中；统计 `online: true` 即得到在线数。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -53,13 +53,13 @@ Worker 未在线不能领取新作业。失联不等于运行已经停止，不�
 
 - `skills/` 按目录递归索引，例如 `analysis/data-exploration`、`modeling/train-evaluate`。模型先看顶层分类，用 `list_skills` 按分类查看子目录和 Skill 简介；只在激活一个 Skill 后，才把它的 Markdown 正文放进模型上下文。
 - Markdown 的 `授权的工具：` 只能列出代码允许的工具。验收规则在代码中；结束或放弃立即收回权限。数据分析交付独立目录内的非空报告；建模交付本次 Skill、当前要求版本的成功运行及有效指标、模型文件。有效实验即使未达标也可交付。
-- Worker 子进程里，`METEOR_PROJECT_DIR` 指向项目输入，`METEOR_RUN_DIR` 指向独立输出目录。可在输出目录写 `result.json`，例如 `{"metrics":{"accuracy":0.7},"artifacts":{"model":"model.bin"}}`。完整输出留在执行节点。子进程不是沙箱，只运行可信项目。
+- Worker 子进程里，`KOEROS_PROJECT_DIR` 指向项目输入，`KOEROS_RUN_DIR` 指向独立输出目录。可在输出目录写 `result.json`，例如 `{"metrics":{"accuracy":0.7},"artifacts":{"model":"model.bin"}}`。完整输出留在执行节点。子进程不是沙箱，只运行可信项目。
 - 同一个项目 ID 可映射到多个节点。代码和数据须预先共享挂载或自行同步，不支持自动同步、分布式梯度训练或源文件并发合并。入口脚本哈希不等于代码和数据版本快照。输出引用由 Worker ID 和项目相对路径组成。
 
 ## 三类记录
 
 - **实验账本**：SQLite；`runs TASK_ID` 查询配置、要求版本、节点、状态、耗时、指标、产物和达标判断。
-- **执行明细**：项目 `.meteor/logs/<task_id>.jsonl`，记录工具调用和事件；完整训练输出单独存放。
+- **执行明细**：项目 `.koeros/logs/<task_id>.jsonl`，记录工具调用和事件；完整训练输出单独存放。
 - **对话历史**：SQLite；原始要求、补充、工具回执和运行摘要。Agent 重启后可按工具批次检查点或等待状态恢复。
 
-验证：进入 `MeteorAgent` 后执行 `python -m unittest discover -s . -p "test_*.py"`。
+验证：进入 `KoerosAgent` 后执行 `python -m unittest discover -s . -p "test_*.py"`。

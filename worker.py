@@ -1,14 +1,14 @@
 """Run coordinator-assigned, trusted Python scripts on locally configured projects.
 
 Scripts run with this worker's permissions, not in a sandbox. Their current directory
-and METEOR_RUN_DIR are project/runs/<run_id>; METEOR_PROJECT_DIR is the project root.
+and KOEROS_RUN_DIR are project/runs/<run_id>; KOEROS_PROJECT_DIR is the project root.
 No project files, logs, or artifacts are copied between nodes. References returned to
 the coordinator are POSIX paths relative to the worker's local project root.
 
-A script can write METEOR_RUN_DIR/result.json (at most 64 KiB), e.g.
+A script can write KOEROS_RUN_DIR/result.json (at most 64 KiB), e.g.
 {"metrics":{"accuracy":0.5},"artifacts":{"model":"model.bin"}}.
 Metrics must be finite JSON numbers, not booleans. Artifact values must name existing
-regular files under METEOR_RUN_DIR. The worker rewrites artifact values to project-
+regular files under KOEROS_RUN_DIR. The worker rewrites artifact values to project-
 relative paths, e.g. runs/<run_id>/model.bin. It reports manifest_error and omits the
 manifest fields if validation fails; this does not change the subprocess status.
 
@@ -153,14 +153,14 @@ class Worker:
         if any(not key or not path.is_dir() for key, path in self.projects.items()):
             raise ValueError("Every project needs a nonempty ID and an existing directory")
         identity = hashlib.sha256(f"{client.url}\0{worker_id}".encode()).hexdigest()
-        state_root = Path(state_dir) if state_dir is not None else Path.home() / ".meteor-worker"
+        state_root = Path(state_dir) if state_dir is not None else Path.home() / ".koeros-worker"
         self.receipts = state_root.expanduser().resolve() / identity
         self.receipts.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.slots = slots
         self.device = device
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        self.secret_env = {name.upper() for name in secret_env} | {"METEOR_TOKEN", "METEOR_WORKER_TOKEN", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"}
+        self.secret_env = {name.upper() for name in secret_env} | {"KOEROS_TOKEN", "KOEROS_WORKER_TOKEN", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"}
 
     def heartbeat(self, running_run_ids=()):
         return self.client.call("heartbeat", worker_id=self.worker_id, projects=sorted(self.projects),
@@ -221,7 +221,7 @@ class Worker:
             for key in list(env):
                 if key.upper() in self.secret_env:
                     del env[key]
-            env.update(METEOR_PROJECT_DIR=str(project), METEOR_RUN_DIR=str(run_dir), PYTHONIOENCODING="utf-8")
+            env.update(KOEROS_PROJECT_DIR=str(project), KOEROS_RUN_DIR=str(run_dir), PYTHONIOENCODING="utf-8")
             if cpu_threads is not None:
                 env.update({key: str(cpu_threads) for key in _THREAD_ENV})
             if self.device is not None:
@@ -314,7 +314,7 @@ class Worker:
                     LOG.warning("Heartbeat failed: %s", exc)
                 stop.wait(self.heartbeat_interval)
 
-        thread = Thread(target=pulse, name="meteor-heartbeat", daemon=True)
+        thread = Thread(target=pulse, name="koeros-heartbeat", daemon=True)
         thread.start()
         try:
             self._serve(online, errors, active, lock, stop)
@@ -328,7 +328,7 @@ class Worker:
         running = {}
         next_claim = 0.0
         claim_delay = 1.0
-        with ThreadPoolExecutor(max_workers=self.slots, thread_name_prefix="meteor-worker") as pool:
+        with ThreadPoolExecutor(max_workers=self.slots, thread_name_prefix="koeros-worker") as pool:
             while not stop.is_set():
                 if errors:
                     raise errors[0]

@@ -1,4 +1,4 @@
-"""Meteor profiles have a single mode; all relative paths are profile-relative."""
+"""Koeros profiles have a single mode; all relative paths are profile-relative."""
 
 import json
 import math
@@ -71,7 +71,7 @@ class RuntimeConfig:
         data = self.data
         if not isinstance(data.get("url"), str):
             raise ValueError("worker 配置需要中央 url")
-        token_env = data.get("token_env", "METEOR_WORKER_TOKEN")
+        token_env = data.get("token_env", "KOEROS_WORKER_TOKEN")
         device = data.get("device")
         if device is not None and (not isinstance(device, str) or "\x00" in device):
             raise ValueError("device 必须是 CUDA_VISIBLE_DEVICES 字符串")
@@ -84,7 +84,7 @@ class RuntimeConfig:
     def orchestrator_settings(self):
         data = self.data
         workers, worker_tokens = {}, {}
-        token = secret(data.get("token_env", "METEOR_TOKEN"))
+        token = secret(data.get("token_env", "KOEROS_TOKEN"))
         for key, item in mapping(data.get("workers", {}), "workers").items():
             node = ident(key, "Worker ID")
             item = mapping(item, f"Worker {node}")
@@ -100,5 +100,5 @@ class RuntimeConfig:
         if not isinstance(host, str) or not host or port > 65535:
             raise ValueError("无效的中央监听地址")
         return dict(host=host, port=port, token=token, workers=workers, worker_tokens=worker_tokens,
-                    db=self.path(data.get("database", "meteor.db")),
+                    db=self.path(data.get("database", "koeros.db")),
                     heartbeat_ttl=number(data.get("heartbeat_ttl", 15), "heartbeat_ttl"))

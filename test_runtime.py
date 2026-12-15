@@ -29,13 +29,13 @@ class RuntimeTests(unittest.TestCase):
 
     def test_config_selects_role_and_resolves_paths_relative_to_config(self):
         with patch.dict(os.environ, {"CENTRAL_KEY": "admin", "NODE_KEY": "node-secret"}):
-            central = self.profile("central.json", {"mode": "orchestrator", "database": "db/meteor.db",
+            central = self.profile("central.json", {"mode": "orchestrator", "database": "db/koeros.db",
                 "token_env": "CENTRAL_KEY", "workers": {"node-a": {"projects": ["chess"], "token_env": "NODE_KEY"}}})
             worker = self.profile("worker.json", {"mode": "worker", "url": "http://127.0.0.1:7778",
                 "token_env": "NODE_KEY", "worker_id": "node-a", "projects": {"chess": "project"}})
             options = central.orchestrator_settings()
             self.assertEqual(options["worker_tokens"], {"node-a": "node-secret"})
-            self.assertEqual(options["db"], self.root / "db" / "meteor.db")
+            self.assertEqual(options["db"], self.root / "db" / "koeros.db")
             self.assertEqual(worker.worker_settings()["projects"], {"chess": self.project})
             self.assertEqual(worker.worker_settings()["secret_env"], ("NODE_KEY",))
             with patch.dict(os.environ, {"NODE_KEY": "admin"}):
@@ -44,7 +44,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_unified_launcher_routes_both_modes(self):
         with patch.dict(os.environ, {"CENTRAL_KEY": "admin", "NODE_KEY": "node-secret"}):
-            central = self.profile("central.json", {"mode": "orchestrator", "database": "db/meteor.db",
+            central = self.profile("central.json", {"mode": "orchestrator", "database": "db/koeros.db",
                 "token_env": "CENTRAL_KEY", "workers": {"node-a": {"projects": ["chess"], "token_env": "NODE_KEY"}}})
             worker = self.profile("worker.json", {"mode": "worker", "url": "http://127.0.0.1:7778",
                 "token_env": "NODE_KEY", "worker_id": "node-a", "projects": {"chess": "project"}})
@@ -61,7 +61,7 @@ class RuntimeTests(unittest.TestCase):
         code = '''import os, time
 from pathlib import Path
 assert 'NODE_KEY' not in os.environ
-root = Path(os.environ['METEOR_PROJECT_DIR'])
+root = Path(os.environ['KOEROS_PROJECT_DIR'])
 while not (root / 'release').exists():
     time.sleep(0.05)
 print('done')

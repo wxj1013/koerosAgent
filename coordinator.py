@@ -569,7 +569,7 @@ def _bearer_token(token, name):
 
 class CoordinatorServer(ThreadingHTTPServer):
     def __init__(self, address, coordinator, token, worker_tokens=None):
-        self.token = _bearer_token(token, "METEOR_TOKEN")
+        self.token = _bearer_token(token, "KOEROS_TOKEN")
         self.worker_tokens = None
         if worker_tokens is not None:
             if not isinstance(worker_tokens, Mapping):

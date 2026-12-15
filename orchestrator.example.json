@@ -2,17 +2,17 @@
   "mode": "orchestrator",
   "host": "127.0.0.1",
   "port": 7778,
-  "database": ".meteor/meteor.db",
-  "token_env": "METEOR_TOKEN",
+  "database": ".koeros/koeros.db",
+  "token_env": "KOEROS_TOKEN",
   "heartbeat_ttl": 15,
   "workers": {
-    "node-a": {"projects": ["chess"], "token_env": "METEOR_NODE_A_TOKEN"},
-    "node-b": {"projects": ["chess"], "token_env": "METEOR_NODE_B_TOKEN"}
+    "node-a": {"projects": ["chess"], "token_env": "KOEROS_NODE_A_TOKEN"},
+    "node-b": {"projects": ["chess"], "token_env": "KOEROS_NODE_B_TOKEN"}
   },
   "agent": {
     "provider": "deepseek",
     "key_env": "DEEPSEEK_API_KEY",
     "model": "deepseek-reasoner",
-    "projects": {"chess": "../MeteorAgentWs"}
+    "projects": {"chess": "../KoerosAgentWs"}
   }
 }

@@ -1,4 +1,4 @@
-"""Unified Meteor launcher and task CLI."""
+"""Unified Koeros launcher and task CLI."""
 
 import argparse
 import json
@@ -20,8 +20,8 @@ def make_agent(client, config, options):
     if not isinstance(provider, str) or provider not in default_keys:
         raise ValueError("agent.provider 必须是 deepseek 或 openai")
     api_key = secret(options.get("key_env", default_keys[provider]))
-    if "model" not in options and os.getenv("METEOR_MODEL"):
-        options = {**options, "model": os.environ["METEOR_MODEL"]}
+    if "model" not in options and os.getenv("KOEROS_MODEL"):
+        options = {**options, "model": os.environ["KOEROS_MODEL"]}
     llm = make_llm(provider, api_key, options)
     return Agent(client, llm, config.projects(options.get("projects")))
 
@@ -67,7 +67,7 @@ def start(config):
         local_host = "127.0.0.1" if server.server_address[0] in ("", "0.0.0.0") else server.server_address[0]
         client = CoordinatorClient(f"http://{local_host}:{server.server_port}", token)
         agent = make_agent(client, config, mapping(settings, "agent"))
-        thread = Thread(target=server.serve_forever, name="meteor-orchestrator", daemon=True)
+        thread = Thread(target=server.serve_forever, name="koeros-orchestrator", daemon=True)
         thread.start()
         try:
             run_agent(agent)
@@ -77,10 +77,10 @@ def start(config):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Meteor 本地实验服务")
+    parser = argparse.ArgumentParser(description="Koeros 本地实验服务")
     parser.add_argument("--config", help="节点 JSON 配置；不指定操作时启动该节点")
-    parser.add_argument("--url", default=os.getenv("METEOR_URL", "http://127.0.0.1:7778"), help="查询与任务操作的中央地址")
-    parser.add_argument("--token-env", default="METEOR_TOKEN", help="查询与任务操作使用的中央密钥变量")
+    parser.add_argument("--url", default=os.getenv("KOEROS_URL", "http://127.0.0.1:7778"), help="查询与任务操作的中央地址")
+    parser.add_argument("--token-env", default="KOEROS_TOKEN", help="查询与任务操作使用的中央密钥变量")
     commands = parser.add_subparsers(dest="command")
     create = commands.add_parser("create")
     create.add_argument("project_id")

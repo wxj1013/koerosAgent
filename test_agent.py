@@ -29,7 +29,7 @@ class AgentTests(unittest.TestCase):
         root = Path(temp.name)
         self.project = root / "project"
         self.project.mkdir()
-        self.server = CoordinatorServer(("127.0.0.1", 0), Coordinator(root / "meteor.db"), "token")
+        self.server = CoordinatorServer(("127.0.0.1", 0), Coordinator(root / "koeros.db"), "token")
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -195,7 +195,7 @@ class AgentTests(unittest.TestCase):
     def test_two_worker_programs_share_project_id_and_keep_old_run_version(self):
         other_root = self.root / "other-project"
         other_root.mkdir()
-        script = "import os\nfrom pathlib import Path\n(Path(os.environ['METEOR_RUN_DIR']) / 'node.txt').write_text(os.environ['METEOR_PROJECT_DIR'], encoding='utf-8')\n"
+        script = "import os\nfrom pathlib import Path\n(Path(os.environ['KOEROS_RUN_DIR']) / 'node.txt').write_text(os.environ['KOEROS_PROJECT_DIR'], encoding='utf-8')\n"
         for root in (self.project, other_root):
             (root / "train.py").write_text(script, encoding="utf-8")
         calls = iter([reply(("load_skill", {"name": "modeling/train-evaluate"})), reply(
@@ -227,7 +227,7 @@ class AgentTests(unittest.TestCase):
     def test_worker_result_survives_agent_restart_and_can_be_accepted(self):
         (self.project / "train.py").write_text('''import json, os
 from pathlib import Path
-out = Path(os.environ["METEOR_RUN_DIR"])
+out = Path(os.environ["KOEROS_RUN_DIR"])
 (out / "model.bin").write_bytes(b"model")
 (out / "result.json").write_text(json.dumps({"metrics":{"score":0.7},"artifacts":{"model":"model.bin"}}))
 ''', encoding="utf-8")
