@@ -99,16 +99,18 @@ class AgentTests(unittest.TestCase):
 
         agent = Agent(self.client, SimpleNamespace(chat=chat), self.projects)
         self.steps(agent, 6)
-        self.assertIn("Skill 根类别：analysis、modeling", received[0]["hist"][0]["content"])
+        self.assertIn('"path": "modeling"', received[0]["hist"][0]["content"])
         for item in received[:2]:
             system = item["hist"][0]["content"]
             self.assertNotIn("建模、训练和评估", system)
             self.assertNotIn("授权的工具：", system)
         listing = json.loads(received[1]["hist"][-1]["content"])
-        self.assertEqual(listing, {"ok": True, "result": {
-            "category": "modeling", "categories": [],
-            "skills": [{"name": "modeling/train-evaluate", "description": "建模、训练和评估，交付指标与模型产物"}],
-        }})
+        self.assertTrue(listing["ok"])
+        self.assertEqual(listing["result"]["category"], "modeling")
+        self.assertEqual([skill.get("path", skill["name"]) for skill in listing["result"]["skills"]], [
+            "modeling/classification", "modeling/neural_networks", "modeling/numerical_models",
+            "modeling/train-evaluate",
+        ])
         selected = received[2]["hist"][0]["content"]
         self.assertIn("当前 Skill：modeling/train-evaluate", selected)
         self.assertIn("# 建模实验", selected)
@@ -116,6 +118,51 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("Skill 根类别", selected)
         self.assertNotIn("list_skills", {tool["function"]["name"] for tool in received[2]["tools"]})
         self.assertFalse(json.loads(self.loaded()["history"][-1]["content"])["ok"])
+
+    def test_dependency_refinement_restores_caller_and_its_inputs(self):
+        docs = self.root / "contracts"
+        for path, contract in {
+            "modeling/modeling.md": {
+                "name": "Modeling", "description": "Train a model",
+                "inputs": {"dataset": {"type": "DatasetRef"}, "config": {"type": "string", "default": None}},
+                "allow_tools": ["write_text"], "allowed_skills": ["data_processing"],
+            },
+            "data_processing/data_processing.md": {
+                "name": "Data processing", "description": "Choose a preparation method",
+            },
+            "data_processing/images/images.md": {
+                "name": "Images", "description": "Prepare images", "allow_tools": ["read_text"],
+            },
+        }.items():
+            doc = docs / path
+            doc.parent.mkdir(parents=True, exist_ok=True)
+            doc.write_text("```json\n" + json.dumps(contract) + "\n```\n", encoding="utf-8")
+
+        agent = Agent(self.client, None, self.projects, docs, skill_types={
+            "DatasetRef": lambda value: isinstance(value, str) and value.endswith(".csv"),
+        })
+        task = {"task_id": self.task_id, "project_id": "test", "state": {"waiting": [], "version": 1}}
+
+        def call(name, arguments):
+            return agent._tool(task, name, arguments, name + str(arguments))
+
+        with self.assertRaisesRegex(ValueError, "dataset"):
+            call("load_skill", {"name": "modeling", "inputs": {"dataset": "images.png"}})
+        call("load_skill", {"name": "modeling", "inputs": {"dataset": "train.csv"}})
+        caller = task["state"]["skill_id"]
+        with self.assertRaisesRegex(ValueError, "未授权"):
+            call("call_skill", {"name": "data_processing/images"})
+        call("call_skill", {"name": "data_processing"})
+        self.assertEqual(call("list_skills", {})["code"], 2)
+        self.assertEqual(call("load_skill", {"name": "data_processing/images"})["code"], 2)
+        self.assertEqual(agent.allowed(task), {"read_text", "finish_skill"})
+        call("finish_skill", {})
+        self.assertEqual(task["state"]["skill_id"], caller)
+        self.assertEqual(task["state"]["skill_inputs"], {"dataset": "train.csv", "config": None})
+        self.assertIn("write_text", agent.allowed(task))
+        self.assertNotIn("finish_task", agent.allowed(task))
+        call("finish_skill", {})
+        self.assertIn("finish_task", agent.allowed(task))
 
     def test_updates_wait_for_complete_tool_batch_and_skill_tools_do_not_leak(self):
         calls = iter([
@@ -151,7 +198,7 @@ class AgentTests(unittest.TestCase):
         script = "import os\nfrom pathlib import Path\n(Path(os.environ['METEOR_RUN_DIR']) / 'node.txt').write_text(os.environ['METEOR_PROJECT_DIR'], encoding='utf-8')\n"
         for root in (self.project, other_root):
             (root / "train.py").write_text(script, encoding="utf-8")
-        calls = iter([reply(("load_skill", {"name": "modeling"})), reply(
+        calls = iter([reply(("load_skill", {"name": "modeling/train-evaluate"})), reply(
             ("submit_run", {"script_path": "train.py", "target_worker": "node-a"}),
             ("submit_run", {"script_path": "train.py", "target_worker": "node-b"}),
         )])
@@ -184,7 +231,7 @@ out = Path(os.environ["METEOR_RUN_DIR"])
 (out / "model.bin").write_bytes(b"model")
 (out / "result.json").write_text(json.dumps({"metrics":{"score":0.7},"artifacts":{"model":"model.bin"}}))
 ''', encoding="utf-8")
-        calls = iter([reply(("load_skill", {"name": "modeling"})),
+        calls = iter([reply(("load_skill", {"name": "modeling/train-evaluate"})),
                       reply(("submit_run", {"script_path": "train.py", "target_worker": "node-a"}))])
         self.steps(Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects), 4)
         self.assertEqual(self.loaded()["status"], "waiting")

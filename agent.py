@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from coordinator_client import CoordinatorHTTPError
+from arguments import validate_arguments
 from skill import Skills
 
 
@@ -70,8 +71,10 @@ def integer(description):
 TOOLS = {
     "list_skills": ("浏览单个类别的直接子类别及 Skill 简介，不读取正文",
                     {"category": text("类别路径（如 modeling）；省略则浏览根目录")}, []),
-    "load_skill": ("按完整路径开始一项 Skill 并在下一轮读取其正文。不能在活跃 Skill 中切换",
-                   {"name": text("list_skills 返回的完整 Skill 路径")}, ["name"]),
+    "load_skill": ("选择 Skill，或细化为当前 Skill 的直属子级",
+                   {"name": text("完整 Skill 路径"), "inputs": {"type": "object"}}, ["name"]),
+    "call_skill": ("调用当前 Skill 契约允许的依赖 Skill",
+                   {"name": text("完整 Skill 路径"), "inputs": {"type": "object"}}, ["name"]),
     "list_files": ("列举项目目录第一层", {"directory": text("项目相对目录")}, []),
     "read_text": ("读取小型项目文本文件", {"path": text("项目相对路径")}, ["path"]),
     "write_text": ("写入小型项目文本文件", {"path": text("项目相对路径"), "content": text("文本")}, ["path", "content"]),
@@ -80,25 +83,38 @@ TOOLS = {
         "timeout": integer("最多执行秒数"), "cpu_threads": integer("CPU 线程请求"), "target_worker": text("可选 Worker ID"),
     }, ["script_path"]),
     "list_runs": ("查看当前实验的运行记录", {}, []),
-    "finish_skill": ("提交验收证据，通过当前 Skill 代码验收才结束", {"evidence": text("运行 ID 或报告路径")}, ["evidence"]),
+    "finish_skill": ("提交产物，完成当前 Skill", {"evidence": text("运行 ID 或报告路径")}, []),
     "abort_skill": ("无法验收时记录失败原因并结束当前 Skill，不会算作交付", {"reason": text("失败原因")}, ["reason"]),
     "finish_task": ("结束任务，报告已完成和未完成事项", {"summary": text("实验总结"), "status": {"type": "string", "enum": ["completed", "incomplete"]}}, ["summary", "status"]),
 }
 
 
 class Agent:
-    def __init__(self, client, llm, projects, skill_directory=None):
+    def __init__(self, client, llm, projects, skill_directory=None, *, skill_types=None):
         self.client = client
         self.llm = llm
         self.projects = {name: Path(path).resolve() for name, path in projects.items()}
-        self.skills = Skills(skill_directory or Path(__file__).with_name("skills"), SKILL_POLICIES, aliases=SKILL_ALIASES)
+        business_tools = {"list_files", "read_text", "write_text", "submit_run", "list_runs"}
+        self.skills = Skills(skill_directory or Path(__file__).with_name("skills"), SKILL_POLICIES,
+                             aliases=SKILL_ALIASES, tools=business_tools, types=skill_types,
+                             results={"markdown_report": check_analysis, "model_run": check_modeling})
 
     def root(self, task):
         return self.projects[task["project_id"]]
 
     def allowed(self, task):
         name = task["state"].get("skill")
-        return {"abort_skill", *self.skills.get(name).tools} if name else {"list_skills", "load_skill", "finish_task"}
+        if not name:
+            return {"list_skills", "load_skill", "read_text", "finish_task"}
+        skill = self.skills.get(name)
+        if not skill.title:
+            return {"abort_skill", *skill.tools}
+        tools = {"finish_skill", *skill.tools}
+        if self.skills.list_category(name)["skills"]:
+            tools.update({"list_skills", "load_skill"})
+        if skill.allowed_skills:
+            tools.add("call_skill")
+        return tools
 
     def pack_tools(self, task):
         return [{"type": "function", "function": {"name": name, "description": TOOLS[name][0],
@@ -116,43 +132,56 @@ class Agent:
         state = task["state"]
         if name not in self.allowed(task):
             raise ToolError(f"当前任务未授权工具: {name}")
-        props, required = TOOLS[name][1:]
-        if not isinstance(args, dict) or not set(required) <= args.keys() or not args.keys() <= props.keys():
-            raise ToolError("工具参数不匹配")
-        for key, value in args.items():
-            kind = props[key]["type"]
-            if ((kind == "string" and not isinstance(value, str)) or (kind == "integer" and type(value) is not int)
-                    or (kind == "array" and (not isinstance(value, list) or not all(isinstance(arg, str) for arg in value)))
-                    or ("enum" in props[key] and value not in props[key]["enum"])):
-                raise ToolError(f"工具参数类型或取值不正确: {key}")
+        args = validate_arguments(args, *TOOLS[name][1:])
+        current = state.get("skill")
         if name == "list_skills":
-            return self.skills.list_category(args.get("category", ""))
-        if name == "load_skill":
+            category = args.get("category", current or "")
+            if current and category != current:
+                raise ToolError("只能浏览当前 Skill 的直属子级")
+            listing = self.skills.list_category(category)
+            if current:
+                listing["code"] = 2
+            return listing
+        if name in {"load_skill", "call_skill"}:
             skill = self.skills.get(args["name"])
+            if name == "call_skill" and skill.name not in self.skills.get(current).allowed_skills:
+                raise ToolError("当前 Skill 未授权调用该依赖")
+            if name == "load_skill" and current and skill.name.rpartition("/")[0] != current:
+                raise ToolError("只能细化为当前 Skill 的直属子级")
+            inputs = skill.bind(args.get("inputs", {}), self.skills.types)
             skill_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{task['task_id']}:{call_id}").hex
-            state.update(skill=skill.name, skill_id=skill_id, skill_runs=[])
-            return {"skill": skill.name, "skill_id": skill_id}
+            if name == "call_skill":
+                state.setdefault("skill_fathers", []).append({
+                    key: state.get(key) for key in ("skill", "skill_id", "skill_runs", "skill_inputs")
+                })
+            state.update(skill=skill.name, skill_id=skill_id, skill_runs=[], skill_inputs=inputs)
+            return {"skill": skill.name, "skill_id": skill_id, "previous_skill": current,
+                    "code": 2 if current and name == "load_skill" else 0}
         if name in ("finish_skill", "abort_skill"):
             if state["waiting"]:
                 raise ToolError("仍有运行待处理")
             skill = self.skills.get(state["skill"])
             if name == "finish_skill":
-                skill.validator(self, task, args["evidence"])
-                outcome = {"skill": skill.name, "status": "accepted", "evidence": args["evidence"]}
+                evidence = args.get("evidence")
+                if skill.validator is not None:
+                    if evidence is None:
+                        raise ToolError(f"需要提供 {skill.name} 的产物")
+                    skill.validator(self, task, evidence)
+                outcome = {"skill": skill.name, "status": "accepted", "evidence": evidence}
             else:
                 outcome = {"skill": skill.name, "status": "not_accepted", "reason": args["reason"]}
             outcome.update(version=state["version"], skill_id=state["skill_id"])
             state.setdefault("deliveries", []).append(outcome)
-            state.update(skill=None, skill_id=None, skill_runs=[])
+            fathers = state.get("skill_fathers")
+            if fathers:
+                state.update(fathers.pop())
+            else:
+                state.update(skill=None, skill_id=None, skill_runs=[], skill_inputs={})
+            outcome["resumed_skill"] = state["skill"]
             return outcome
         if name == "finish_task":
             if not args["summary"].strip():
                 raise ToolError("需要非空总结")
-            if args["status"] == "completed" and not any(
-                item["status"] == "accepted" and item["version"] == state["version"]
-                for item in state.get("deliveries", [])
-            ):
-                raise ToolError("当前要求版本没有通过验收的产出；可继续执行，或按 incomplete 报告")
             state["final"] = {**args, "version": state["version"]}
             return "任务已记录最终结果"
         if name == "list_runs":
@@ -243,11 +272,17 @@ class Agent:
         if not skill:
             root_categories = "、".join(self.skills.list_category()["categories"])
             instruction += (f"\nSkill 根类别：{root_categories}。按任务类型用 list_skills 浏览相关类别；"
-                            "只看相关分支的简介，再用 load_skill 加载选中的完整 Skill 路径。")
+                            "只看相关分支的简介，再用 load_skill 加载选中的完整 Skill 路径。"
+                            "\n顶层 Skill：" + json.dumps(self.skills.list_category()["skills"], ensure_ascii=False))
         if state.get("criteria"):
             instruction += "\n用户设定的结构化验收口径：" + json.dumps(state["criteria"], ensure_ascii=False)
         if skill:
             instruction += f"\n当前 Skill：{skill.name}，skill_id={state['skill_id']}\n{skill.prompt}"
+            if skill.title:
+                dependencies = [self.skills.metadata(path) for path in skill.allowed_skills]
+                instruction += "\n当前输入和可调用依赖：" + json.dumps({
+                    "inputs": state.get("skill_inputs", {}), "allowed_skills": dependencies
+                }, ensure_ascii=False)
         message = self.llm.chat(hist=[{"role": "system", "content": instruction}, *hist], tools=self.pack_tools(task))
         turn = {"role": "assistant", "content": message.content}
         calls = list(message.tool_calls or [])
@@ -288,7 +323,7 @@ class Agent:
         try:
             if name not in batch["allowed"]:
                 raise ToolError("工具不在本轮授权范围内")
-            if len(calls) > 1 and name in {"load_skill", "finish_skill", "abort_skill", "finish_task"}:
+            if len(calls) > 1 and name in {"load_skill", "call_skill", "finish_skill", "abort_skill", "finish_task"}:
                 raise ToolError("开始、验收、终止必须单独调用")
             result = self._tool(task, name, json.loads(call["function"]["arguments"]), f"{batch['batch_id']}:{index}")
             ok = True
@@ -299,6 +334,11 @@ class Agent:
         except (ValueError, OSError, OverflowError) as exc:
             result, ok = str(exc), False
         self.log(task, "tool.result", tool_call_id=call["id"], tool=name, ok=ok,
+                 call_id=f"{batch['batch_id']}:{index}", parent_id=batch["batch_id"],
+                 arguments=call["function"]["arguments"],
+                 routing_code=(result.get("code", 0) if ok else -1)
+                 if name in {"load_skill", "call_skill", "list_skills"} else None,
+                 transition=result if ok and name in {"load_skill", "call_skill", "finish_skill", "abort_skill"} else None,
                  skill_id=state.get("skill_id"), run_id=result.get("run_id") if isinstance(result, dict) else None,
                  error=None if ok else result)
         task["history"].append({"role": "tool", "tool_call_id": call["id"],
