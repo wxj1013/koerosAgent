@@ -29,7 +29,8 @@ class AgentTests(unittest.TestCase):
         root = Path(temp.name)
         self.project = root / "project"
         self.project.mkdir()
-        self.server = CoordinatorServer(("127.0.0.1", 0), Coordinator(root / "koeros.db"), "token")
+        self.server = CoordinatorServer(("127.0.0.1", 0), Coordinator(
+            root / "koeros.db", projects={"test": self.project}), "token")
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -46,6 +47,17 @@ class AgentTests(unittest.TestCase):
     def steps(self, agent, count):
         for _ in range(count):
             self.assertTrue(agent.step(self.task_id))
+
+    def bind(self, chat, worker_id="node-a"):
+        self.client.call("heartbeat", worker_id=worker_id, projects=["test"], slots=1, running_run_ids=[])
+        claim = self.client.call("agent_claim", worker_id=worker_id, projects=["test"])
+        self.assertIsNotNone(claim)
+        agent = Agent(self.client, SimpleNamespace(chat=chat), self.projects, worker_id=worker_id)
+        agent.claim_id = claim["claim_id"]
+        return agent
+
+    def execution(self):
+        return self.client.call("query", task_id=self.task_id, log="execution", limit=100)
 
     def test_skill_markdown_cannot_grant_extra_tools(self):
         docs = shutil.copytree(Path(__file__).with_name("skills"), self.root / "skills")
@@ -97,7 +109,7 @@ class AgentTests(unittest.TestCase):
             received.append(kwargs)
             return next(calls)
 
-        agent = Agent(self.client, SimpleNamespace(chat=chat), self.projects)
+        agent = self.bind(chat)
         self.steps(agent, 6)
         self.assertIn('"path": "modeling"', received[0]["hist"][0]["content"])
         for item in received[:2]:
@@ -117,7 +129,7 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("# 数据分析", selected)
         self.assertNotIn("Skill 根类别", selected)
         self.assertNotIn("list_skills", {tool["function"]["name"] for tool in received[2]["tools"]})
-        self.assertFalse(json.loads(self.loaded()["history"][-1]["content"])["ok"])
+        self.assertFalse(self.execution()[-1]["ok"])
 
     def test_dependency_refinement_restores_caller_and_its_inputs(self):
         docs = self.root / "contracts"
@@ -140,7 +152,7 @@ class AgentTests(unittest.TestCase):
 
         agent = Agent(self.client, None, self.projects, docs, skill_types={
             "DatasetRef": lambda value: isinstance(value, str) and value.endswith(".csv"),
-        })
+        }, worker_id="node-a")
         task = {"task_id": self.task_id, "project_id": "test", "state": {"waiting": [], "version": 1}}
 
         def call(name, arguments):
@@ -155,14 +167,14 @@ class AgentTests(unittest.TestCase):
         call("call_skill", {"name": "data_processing"})
         self.assertEqual(call("list_skills", {})["code"], 2)
         self.assertEqual(call("load_skill", {"name": "data_processing/images"})["code"], 2)
-        self.assertEqual(agent.allowed(task), {"read_text", "finish_skill"})
+        self.assertEqual(agent.allowed(task), {"read_text", "finish_skill", "reject_skill", "query_logs"})
         call("finish_skill", {})
         self.assertEqual(task["state"]["skill_id"], caller)
         self.assertEqual(task["state"]["skill_inputs"], {"dataset": "train.csv", "config": None})
         self.assertIn("write_text", agent.allowed(task))
-        self.assertNotIn("finish_task", agent.allowed(task))
+        self.assertNotIn("report_task", agent.allowed(task))
         call("finish_skill", {})
-        self.assertIn("finish_task", agent.allowed(task))
+        self.assertIn("report_task", agent.allowed(task))
 
     def test_updates_wait_for_complete_tool_batch_and_skill_tools_do_not_leak(self):
         calls = iter([
@@ -170,27 +182,25 @@ class AgentTests(unittest.TestCase):
             reply(("write_text", {"path": "a.txt", "content": "a"}), ("write_text", {"path": "b.txt", "content": "b"})),
             reply(("list_runs", {})),  # modeling-only, even if the model asks for it
             reply(("finish_skill", {"evidence": "a.txt"})),
-            reply(("abort_skill", {"reason": "没有报告"})),
+            reply(("reject_skill", {"reason": "没有报告"})),
             reply(("write_text", {"path": "no.txt", "content": "no"})),
         ])
-        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects)
+        agent = self.bind(lambda **kwargs: next(calls))
         self.steps(agent, 4)  # load skill, ask for two tools, execute first tool
         self.client.call("update", task_id=self.task_id, content="先保留旧输出")
-        self.steps(agent, 1)
-        hist = self.loaded()["history"]
-        self.assertEqual([item["role"] for item in hist[-3:]], ["assistant", "tool", "tool"])
-        self.steps(agent, 1)
-        self.assertIn("先保留旧输出", self.loaded()["history"][-1]["content"])
+        self.steps(agent, 1)  # second write finishes the batch before the model sees the supplement
         self.assertTrue((self.project / "b.txt").exists())
+        supplement = max(item["seq"] for item in self.loaded()["conversation"] if "先保留旧输出" in item["content"])
+        self.assertFalse(any(item["event"] == "llm.turn" and item["seq"] > supplement for item in self.execution()))
         self.steps(agent, 2)
-        self.assertIn("授权", self.loaded()["history"][-1]["content"])
+        self.assertIn("授权", str(self.execution()[-1].get("result")))
         self.steps(agent, 2)
-        self.assertIn("Markdown", self.loaded()["history"][-1]["content"])
-        self.assertEqual(self.loaded()["state"]["skill"], "analysis/data-exploration")  # legacy alias normalized
+        self.assertIn("Markdown", str(self.execution()[-1].get("result")))
+        self.assertEqual(self.loaded()["projection"]["skill"], "analysis/data-exploration")
         self.steps(agent, 4)
-        self.assertIsNone(self.loaded()["state"]["skill"])
+        self.assertIsNone(self.loaded()["projection"]["skill"])
         self.assertFalse((self.project / "no.txt").exists())
-        self.assertIn("授权", self.loaded()["history"][-1]["content"])
+        self.assertIn("授权", str(self.execution()[-1].get("result")))
 
     def test_two_worker_programs_share_project_id_and_keep_old_run_version(self):
         other_root = self.root / "other-project"
@@ -202,7 +212,7 @@ class AgentTests(unittest.TestCase):
             ("submit_run", {"script_path": "train.py", "target_worker": "node-a"}),
             ("submit_run", {"script_path": "train.py", "target_worker": "node-b"}),
         )])
-        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects)
+        agent = self.bind(lambda **kwargs: next(calls))
         self.steps(agent, 5)
         worker_a = Worker(self.client, "node-a", self.projects, state_dir=self.root / "receipts")
         worker_b = Worker(self.client, "node-b", {"test": other_root}, state_dir=self.root / "receipts")
@@ -219,9 +229,9 @@ class AgentTests(unittest.TestCase):
             self.client.call("finish", worker_id=worker.worker_id, run_id=lease["run_id"], result=result)
         self.steps(agent, 1)
         loaded = self.loaded()
-        self.assertEqual(loaded["state"]["version"], 2)
-        self.assertEqual(loaded["state"]["criteria"]["threshold"], 0.9)
-        self.assertIn("下次用新阈值", loaded["history"][-3]["content"])
+        self.assertEqual(loaded["projection"]["version"], 2)
+        self.assertEqual(loaded["projection"]["criteria"]["threshold"], 0.9)
+        self.assertTrue(any("下次用新阈值" in item["content"] for item in loaded["conversation"]))
         self.assertEqual([run["version"] for run in self.client.call("runs", task_id=self.task_id)], [1, 1])
 
     def test_worker_claim_handoff_waits_for_full_batch_and_records_report(self):
@@ -289,7 +299,7 @@ out = Path(os.environ["KOEROS_RUN_DIR"])
 ''', encoding="utf-8")
         calls = iter([reply(("load_skill", {"name": "modeling/train-evaluate"})),
                       reply(("submit_run", {"script_path": "train.py", "target_worker": "node-a"}))])
-        self.steps(Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects), 4)
+        self.steps(self.bind(lambda **kwargs: next(calls)), 4)
         self.assertEqual(self.loaded()["status"], "waiting")
         self.assertIsNone(self.client.call("claim", worker_id="node-b", projects=["test"]))
         worker = Worker(self.client, "node-a", self.projects, state_dir=self.root / "receipts")
@@ -298,14 +308,54 @@ out = Path(os.environ["KOEROS_RUN_DIR"])
         self.assertEqual(result["status"], "succeeded", result)
         self.client.call("finish", worker_id="node-a", run_id=lease["run_id"], result=result)
         calls = iter([reply(("finish_skill", {"evidence": lease["run_id"]})),
-                      reply(("finish_task", {"summary": "记录结果，未达标", "status": "completed"}))])
-        self.steps(Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects), 5)
+                      reply(("report_task", {"objective": "记录结果", "status": 1,
+                                            "conclusion": "未达标", "next_step": "换特征"}))])
+        self.steps(self.bind(lambda **kwargs: next(calls)), 5)
         self.assertEqual(self.loaded()["status"], "done")
         run = self.client.call("runs", task_id=self.task_id)[0]
         self.assertEqual(run["expectation"], "not_met")
         self.assertEqual(run["result"]["metrics"]["score"], 0.7)
         self.assertTrue((self.project / run["result"]["artifacts"]["model"]).exists())
-        self.assertEqual(self.loaded()["state"]["final"]["status"], "completed")
+        self.assertEqual(self.loaded()["projection"]["final"]["status"], 1)
+
+    def test_sync_call_after_async_is_rejected_without_running(self):
+        (self.project / "train.py").write_text("print('go')\n", encoding="utf-8")
+        calls = iter([
+            reply(("load_skill", {"name": "modeling/train-evaluate"})),
+            reply(("submit_run", {"script_path": "train.py"}),
+                  ("write_text", {"path": "late.txt", "content": "no"})),
+        ])
+        self.steps(self.bind(lambda **kwargs: next(calls)), 5)
+        self.assertEqual(self.loaded()["status"], "waiting")
+        self.assertFalse((self.project / "late.txt").exists())
+        self.assertIn("同步工具", str(self.execution()[-1]["result"]))
+
+    def test_custom_async_kind_blocks_claim_until_the_whole_batch_settles(self):
+        self.server.coordinator.async_kinds.add("probe")
+        self.client.call("heartbeat", worker_id="node-a", projects=["test"], slots=1, running_run_ids=[])
+        self.client.call("heartbeat", worker_id="node-b", projects=["test"], slots=1, running_run_ids=[])
+        claim = self.client.call("agent_claim", worker_id="node-a", projects=["test"])
+        fields = {"worker_id": "node-a", "claim_id": claim["claim_id"], "task_id": self.task_id,
+                  "project_id": "test", "batch_id": "batch-1", "turn_id": "turn-1"}
+        self.client.call("agent_record", **fields, receipt="skill-select", entries=[{
+            "kind": "execution", "event": "skill.activated",
+            "fields": {"action": "select", "skill": "modeling", "skill_id": "skill-1", "inputs": {}},
+        }])
+        for job_id in ("job-1", "job-2"):
+            self.client.call("agent_submit", **fields, kind="probe", job_id=job_id, spec={"note": job_id})
+        self.client.call("agent_release", **fields)
+        self.assertIsNone(self.client.call("agent_claim", worker_id="node-b", projects=["test"]))
+        self.assertEqual(self.client.call("async_finish", job_id="job-1", result={"status": "succeeded"}), {})
+        self.assertIsNone(self.client.call("agent_claim", worker_id="node-b", projects=["test"]))
+        self.client.call("async_finish", job_id="job-2", result={"status": "failed"})
+        from coordinator import Coordinator
+        reloaded = Coordinator(self.root / "koeros.db", projects={"test": self.project})
+        restored = reloaded.load({"task_id": self.task_id})
+        self.assertEqual(restored["projection"]["skill"], "modeling")
+        self.assertEqual(restored["pending_batch"]["batch_id"], "batch-1")
+        self.assertEqual({job["job_id"] for job in restored["pending_batch"]["jobs"]}, {"job-1", "job-2"})
+        taken = self.client.call("agent_claim", worker_id="node-b", projects=["test"])
+        self.assertEqual(taken["task_id"], self.task_id)
 
 
 if __name__ == "__main__":

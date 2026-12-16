@@ -1,9 +1,12 @@
 """Durable HTTP coordinator for one main Agent and multiple workers.
 
 Keep the SQLite file on the coordinator host's local disk, not a network drive.
-Other processes connect via HTTP. Only one main Agent may perform task
-checkpoints; revisions guard stale writes, not Agent ownership. Claimed runs
-remain assigned across restarts; this protocol does not provide worker leases.
+Other processes connect via HTTP. Agent context is the project log directory
+(<project>/log/core, conversation, execution); the coordinator is the only writer.
+SQLite tracks the queue, claims, heartbeats and async jobs of any kind. Agent
+load returns the Task projection folded from the execution log. The history
+checkpoint API remains for older callers. Claimed runs remain assigned across
+restarts; this protocol does not provide worker leases.
 Use a TLS reverse proxy or a private tunnel if clients connect over an untrusted
 network: the HTTP listener itself does not encrypt the bearer token.
 
@@ -53,9 +56,21 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import sqlite3
 import time
 import uuid
+
+from tasklog import (
+    append_record,
+    fold,
+    log_file,
+    max_seq,
+    pending_batch,
+    projection_view,
+    read_records,
+    transcript_for,
+)
 
 
 _SCHEMA = """
@@ -121,10 +136,51 @@ CREATE TABLE IF NOT EXISTS task_reports (
     report TEXT NOT NULL,
     PRIMARY KEY (task_id, revision)
 );
+CREATE TABLE IF NOT EXISTS log_counters (
+    task_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS log_receipts (
+    task_id TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    response TEXT NOT NULL,
+    PRIMARY KEY (task_id, receipt)
+);
+CREATE TABLE IF NOT EXISTS async_batches (
+    batch_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    claim_id TEXT NOT NULL,
+    turn_id TEXT,
+    created_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled'))
+);
+CREATE TABLE IF NOT EXISTS async_jobs (
+    job_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES async_batches(batch_id),
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    kind TEXT NOT NULL,
+    ref TEXT,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'finished')),
+    queued_at REAL NOT NULL,
+    started_at REAL,
+    ended_at REAL,
+    result TEXT
+);
+CREATE INDEX IF NOT EXISTS async_jobs_task ON async_jobs(task_id, status);
+CREATE INDEX IF NOT EXISTS async_jobs_ref ON async_jobs(ref);
 """
-_AGENT_OPERATIONS = frozenset({"agent_claim", "agent_release", "agent_load", "agent_save", "agent_submit", "agent_runs"})
+_AGENT_OPERATIONS = frozenset({
+    "agent_claim", "agent_release", "agent_load", "agent_save", "agent_submit", "agent_runs",
+    "agent_record", "agent_query", "agent_report",
+})
 _WORKER_OPERATIONS = frozenset({"heartbeat", "claim", "finish"}) | _AGENT_OPERATIONS
-_OPERATIONS = _WORKER_OPERATIONS | {"create", "update", "tasks", "load", "save", "submit", "runs", "workers"}
+_OPERATIONS = _WORKER_OPERATIONS | {
+    "create", "update", "tasks", "load", "save", "submit", "runs", "workers", "query", "async_finish",
+}
+_WORKER_LOG_EVENTS = frozenset({
+    "llm.turn", "tool.result", "skill.activated", "skill.finished", "skill.rejected", "batch.consumed",
+})
+_CONVERSATION_EVENTS = frozenset({"initial", "supplement", "reply", "batch", "report"})
 _MAX_BODY = 16 * 1024 * 1024
 
 
@@ -221,7 +277,7 @@ def _run_record(row):
 
 
 class Coordinator:
-    def __init__(self, db, workers=None, heartbeat_ttl=15, clock=time.time):
+    def __init__(self, db, workers=None, heartbeat_ttl=15, clock=time.time, projects=None):
         self.db = os.fspath(db)
         if not self.db or self.db == ":memory:":
             raise ValueError("the coordinator requires a persistent local SQLite file")
@@ -231,6 +287,22 @@ class Coordinator:
             raise ValueError("clock must be a callable returning Unix seconds")
         self._heartbeat_ttl = heartbeat_ttl
         self._clock = clock
+        self.async_kinds = {"python_run"}
+        self._projects = None
+        if projects is not None:
+            if not isinstance(projects, Mapping):
+                raise ValueError("projects must map project IDs to directories")
+            parsed = {}
+            for project_id, path in projects.items():
+                try:
+                    project_id = _text({"project_id": project_id}, "project_id", identifier=True)
+                except APIError as exc:
+                    raise ValueError(str(exc)) from exc
+                directory = Path(path).resolve()
+                if not directory.is_dir():
+                    raise ValueError(f"project directory does not exist: {project_id}")
+                parsed[project_id] = directory
+            self._projects = parsed
         self._configured_workers = None
         if workers is not None:
             if not isinstance(workers, Mapping):
@@ -295,13 +367,17 @@ class Coordinator:
             """, (worker_id,)).fetchone()
             if claim is not None:
                 return dict(claim) if claim["project_id"] in projects else None
+            # ready work, or a waiting task whose async batch (any kind) has fully settled.
             candidates = conn.execute("""
                 SELECT task_id, project_id FROM tasks
                 WHERE NOT EXISTS (SELECT 1 FROM agent_claims
                                   WHERE agent_claims.task_id = tasks.task_id AND released_at IS NULL)
-                  AND (status = 'ready' OR (EXISTS (SELECT 1 FROM events WHERE events.task_id = tasks.task_id)
-                       AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.task_id = tasks.task_id
-                                       AND runs.status != 'finished')))
+                  AND (status = 'ready' OR (
+                        status = 'waiting'
+                        AND NOT EXISTS (SELECT 1 FROM async_jobs
+                                        WHERE async_jobs.task_id = tasks.task_id AND status != 'finished')
+                        AND NOT EXISTS (SELECT 1 FROM runs
+                                        WHERE runs.task_id = tasks.task_id AND status != 'finished')))
                 ORDER BY tasks.rowid
             """)
             task = next((row for row in candidates if row["project_id"] in projects), None)
@@ -310,6 +386,8 @@ class Coordinator:
             claim_id = uuid.uuid4().hex
             conn.execute("INSERT INTO agent_claims VALUES (?, ?, ?, ?, NULL)",
                          (claim_id, task["task_id"], worker_id, now))
+            self._log(conn, task["project_id"], "execution", task["task_id"], "claim.acquired",
+                      {"claim_id": claim_id, "worker_id": worker_id})
             return {**dict(task), "claim_id": claim_id}
 
     def _agent_claim(self, conn, body, task_id, *, released=False):
@@ -326,8 +404,13 @@ class Coordinator:
         task_id = _text(body, "task_id", identifier=True)
         with self._transaction(write=True) as conn:
             claim = self._agent_claim(conn, body, task_id, released=True)
-            conn.execute("UPDATE agent_claims SET released_at = ? WHERE claim_id = ? AND released_at IS NULL",
-                         (self._clock(), claim["claim_id"]))
+            released = conn.execute(
+                "UPDATE agent_claims SET released_at = ? WHERE claim_id = ? AND released_at IS NULL",
+                (self._clock(), claim["claim_id"]))
+            if released.rowcount:
+                task = self._task(conn, task_id)
+                self._log(conn, task["project_id"], "execution", task_id, "claim.released",
+                          {"claim_id": claim["claim_id"], "worker_id": claim["worker_id"]})
         return {}
 
     @staticmethod
@@ -337,28 +420,77 @@ class Coordinator:
             raise APIError(404, "task not found")
         return row
 
+    def _project_path(self, project_id):
+        if self._projects is None:
+            return None
+        return self._projects.get(project_id)
+
+    def _alloc_seq(self, conn, project, task_id):
+        row = conn.execute("SELECT seq FROM log_counters WHERE task_id = ?", (task_id,)).fetchone()
+        current = 0 if row is None else row["seq"]
+        seq = max(current, max_seq(project, task_id)) + 1
+        if row is None:
+            conn.execute("INSERT INTO log_counters(task_id, seq) VALUES (?, ?)", (task_id, seq))
+        else:
+            conn.execute("UPDATE log_counters SET seq = ? WHERE task_id = ?", (seq, task_id))
+        return seq
+
+    def _log(self, conn, project_id, kind, task_id, event, fields):
+        project = self._project_path(project_id)
+        if project is None:
+            return None
+        return append_record(project, kind, task_id, event, fields, self._alloc_seq(conn, project, task_id))
+
+    def _remember(self, conn, task_id, receipt, response):
+        conn.execute("INSERT INTO log_receipts(task_id, receipt, response) VALUES (?, ?, ?)",
+                     (task_id, receipt, _dumps(response)))
+        return response
+
+    def _recall(self, conn, task_id, receipt):
+        row = conn.execute("SELECT response FROM log_receipts WHERE task_id = ? AND receipt = ?",
+                           (task_id, receipt)).fetchone()
+        return None if row is None else _loads(row["response"])
+
     def create(self, body):
         project_id = _text(body, "project_id", identifier=True)
         content = _text(body, "content")
         criteria = _dumps(_criteria(body))
         task_id = str(uuid.uuid4())
+        criteria_value = _criteria(body)
         with self._transaction(write=True) as conn:
             conn.execute("""
                 INSERT INTO tasks(task_id, project_id, content, initial_content, criteria, initial_criteria)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (task_id, project_id, content, content, criteria, criteria))
+            self._log(conn, project_id, "conversation", task_id, "initial",
+                      {"role": "user", "content": content, "version": 1, "criteria": criteria_value})
+            self._log(conn, project_id, "execution", task_id, "task.created",
+                      {"project_id": project_id, "content": content, "version": 1})
         return {"task_id": task_id}
 
     def update(self, body):
         task_id = _text(body, "task_id", identifier=True)
         content = _text(body, "content")
-        criteria = _dumps(_criteria(body)) if "criteria" in body else None
+        criteria_value = _criteria(body) if "criteria" in body else None
+        criteria = _dumps(criteria_value) if "criteria" in body else None
         with self._transaction(write=True) as conn:
-            version = self._task(conn, task_id)["version"] + 1
-            conn.execute("UPDATE tasks SET content = ?, version = ?, criteria = COALESCE(?, criteria) WHERE task_id = ?",
-                         (content, version, criteria, task_id))
+            task = self._task(conn, task_id)
+            version = task["version"] + 1
+            # A finished task accepts another instruction. An open async batch stays waiting.
+            status = task["status"] if task["status"] == "waiting" else "ready"
+            conn.execute("""
+                UPDATE tasks SET content = ?, version = ?, criteria = COALESCE(?, criteria), status = ?
+                WHERE task_id = ?
+            """, (content, version, criteria, status, task_id))
             conn.execute("INSERT INTO events(task_id, type, content, version, criteria) VALUES (?, ?, ?, ?, ?)",
                          (task_id, "user.updated", _dumps(content), version, criteria))
+            fields = {"role": "user", "content": content, "version": version}
+            execution = {"version": version, "content": content}
+            if "criteria" in body:
+                fields["criteria"] = criteria_value
+                execution["criteria"] = criteria_value
+            self._log(conn, task["project_id"], "conversation", task_id, "supplement", fields)
+            self._log(conn, task["project_id"], "execution", task_id, "user.updated", execution)
         return {}
 
     def tasks(self, body):
@@ -372,8 +504,7 @@ class Coordinator:
     def load(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         with self._transaction() as conn:
-            if agent:
-                self._agent_claim(conn, body, task_id)
+            claim = self._agent_claim(conn, body, task_id) if agent else None
             task = self._task(conn, task_id)
             events = []
             for row in conn.execute("SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,)):
@@ -383,7 +514,7 @@ class Coordinator:
                 if row["criteria"] is not None:
                     event["criteria"] = _loads(row["criteria"])
                 events.append(event)
-            return {
+            payload = {
                 "task_id": task_id, "project_id": task["project_id"], "content": task["content"],
                 "initial_content": task["initial_content"], "criteria": _loads(task["criteria"]),
                 "initial_criteria": _loads(task["initial_criteria"]),
@@ -393,6 +524,18 @@ class Coordinator:
                     "SELECT report FROM task_reports WHERE task_id = ? ORDER BY revision", (task_id,))],
                 "revision": task["revision"],
             }
+            project = self._project_path(task["project_id"])
+            if agent and project is None:
+                raise APIError(409, "project log directory is not configured")
+            if project is not None:
+                execution = read_records(log_file(project, "execution", task_id))
+                state = fold(execution, criteria=_loads(task["initial_criteria"]))
+                payload["projection"] = projection_view(state)
+                payload["conversation"] = read_records(log_file(project, "conversation", task_id))
+                payload["pending_batch"] = pending_batch(state, execution)
+                if agent:
+                    payload["transcript"] = transcript_for(execution, claim["claim_id"])
+            return payload
 
     def save(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
@@ -438,27 +581,118 @@ class Coordinator:
     def submit(self, body, *, agent=False):
         task_id = _text(body, "task_id", identifier=True)
         project_id = _text(body, "project_id", identifier=True)
-        run_id = _text(body, "run_id", identifier=True)
-        spec = _required(body, "spec")
-        version = _integer(_required(body, "version"), "version")
-        # Arbitrary JSON is retained; only a nonempty string is a worker route.
+        kind = body.get("kind", "python_run")
+        if not isinstance(kind, str) or kind not in self.async_kinds:
+            raise APIError(400, "unknown async job kind")
+        # python_run is the built-in program runner. Other kinds share the batch/job tables.
+        if kind == "python_run":
+            run_id = _text(body, "run_id", identifier=True)
+            spec = _required(body, "spec")
+            version = _integer(_required(body, "version"), "version")
+        else:
+            run_id = None
+            spec = body.get("spec", {})
+            if not isinstance(spec, dict):
+                raise APIError(400, "spec must be an object")
+            version = _integer(body.get("version", 1), "version")
         target = spec.get("target_worker") if isinstance(spec, dict) else None
         target = _dumps(target) if isinstance(target, str) and target else None
         with self._transaction(write=True) as conn:
-            if agent:
-                self._agent_claim(conn, body, task_id)
-            if self._task(conn, task_id)["project_id"] != project_id:
+            claim = self._agent_claim(conn, body, task_id) if agent else None
+            task = self._task(conn, task_id)
+            if task["project_id"] != project_id:
                 raise APIError(409, "project does not match task")
-            previous = conn.execute("SELECT task_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if previous is not None:
-                if previous["task_id"] != task_id:
-                    raise APIError(409, "run ID belongs to another task")
-            else:
-                conn.execute("""
-                    INSERT INTO runs(run_id, task_id, project_id, spec, version, target_worker)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (run_id, task_id, project_id, _dumps(spec), version, target))
-        return {"run_id": run_id}
+            if agent and self._project_path(project_id) is None:
+                raise APIError(409, "project log directory is not configured")
+            if kind == "python_run":
+                previous = conn.execute("SELECT task_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if previous is not None:
+                    if previous["task_id"] != task_id:
+                        raise APIError(409, "run ID belongs to another task")
+                else:
+                    conn.execute("""
+                        INSERT INTO runs(run_id, task_id, project_id, spec, version, target_worker)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (run_id, task_id, project_id, _dumps(spec), version, target))
+            if not agent:
+                return {"run_id": run_id}
+            job_id = _text(body, "job_id", identifier=True)
+            batch_id = _text(body, "batch_id", identifier=True)
+            turn_id = _text(body, "turn_id", identifier=True)
+            existing = conn.execute("SELECT * FROM async_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if existing is not None:
+                if existing["task_id"] != task_id:
+                    raise APIError(409, "job ID belongs to another task")
+                return {"duplicate": True, "record": self._job_submitted_record(existing)}
+            open_batch = conn.execute(
+                "SELECT batch_id FROM async_batches WHERE task_id = ? AND status = 'open'", (task_id,)).fetchone()
+            if open_batch is not None and open_batch["batch_id"] != batch_id:
+                raise APIError(409, "task already has an open async batch")
+            now = self._clock()
+            if open_batch is None:
+                conn.execute(
+                    "INSERT INTO async_batches(batch_id, task_id, claim_id, turn_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (batch_id, task_id, claim["claim_id"], turn_id, now))
+            skill_id = body.get("skill_id")
+            if skill_id is not None and not isinstance(skill_id, str):
+                raise APIError(400, "skill_id must be a string")
+            conn.execute("""
+                INSERT INTO async_jobs(job_id, batch_id, task_id, kind, ref, status, queued_at)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?)
+            """, (job_id, batch_id, task_id, kind, run_id, now))
+            conn.execute("UPDATE tasks SET status = 'waiting' WHERE task_id = ?", (task_id,))
+            record = self._log(conn, project_id, "execution", task_id, "job.submitted", {
+                "job_id": job_id, "batch_id": batch_id, "kind": kind, "run_id": run_id,
+                "turn_id": turn_id, "skill_id": skill_id, "claim_id": claim["claim_id"],
+                "worker_id": claim["worker_id"],
+            })
+            return {"duplicate": False, "record": record}
+
+    def _job_submitted_record(self, job):
+        return {
+            "event": "job.submitted", "job_id": job["job_id"], "batch_id": job["batch_id"],
+            "kind": job["kind"], "run_id": job["ref"], "task_id": job["task_id"],
+        }
+
+    def async_finish(self, body):
+        """Completion hook for async kinds other than python_run."""
+        job_id = _text(body, "job_id", identifier=True)
+        result = _required(body, "result")
+        with self._transaction(write=True) as conn:
+            job = conn.execute("SELECT * FROM async_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if job is None:
+                raise APIError(404, "async job not found")
+            if job["kind"] == "python_run":
+                raise APIError(409, "python_run jobs finish through the worker")
+            if job["status"] != "finished":
+                self._complete_job(conn, job, result)
+        return {}
+
+    def _complete_job(self, conn, job, result):
+        now = self._clock()
+        started = now if job["started_at"] is None else job["started_at"]
+        queue_seconds = None if job["started_at"] is None else max(0.0, job["started_at"] - job["queued_at"])
+        conn.execute("""
+            UPDATE async_jobs
+            SET status = 'finished', result = ?, ended_at = ?, started_at = COALESCE(started_at, ?)
+            WHERE job_id = ? AND status != 'finished'
+        """, (_dumps(result), now, now, job["job_id"]))
+        task = self._task(conn, job["task_id"])
+        self._log(conn, task["project_id"], "execution", job["task_id"], "job.finished", {
+            "job_id": job["job_id"], "batch_id": job["batch_id"], "kind": job["kind"],
+            "run_id": job["ref"], "result": result, "queue_seconds": queue_seconds,
+            "exec_seconds": max(0.0, now - started),
+        })
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS n FROM async_jobs WHERE batch_id = ? AND status != 'finished'",
+            (job["batch_id"],)).fetchone()["n"]
+        if remaining == 0:
+            settled = conn.execute(
+                "UPDATE async_batches SET status = 'settled' WHERE batch_id = ? AND status != 'settled'",
+                (job["batch_id"],))
+            if settled.rowcount:
+                self._log(conn, task["project_id"], "execution", job["task_id"], "batch.settled",
+                          {"batch_id": job["batch_id"]})
 
     def _check_worker_projects(self, worker_id, projects=()):
         if self._configured_workers is None:
@@ -554,6 +788,10 @@ class Coordinator:
                 return None
             conn.execute("UPDATE runs SET status = 'running', worker_id = ?, claimed_at = ? WHERE seq = ?",
                          (worker_id, now, run["seq"]))
+            conn.execute("""
+                UPDATE async_jobs SET status = 'running', started_at = ?
+                WHERE ref = ? AND kind = 'python_run' AND status = 'queued'
+            """, (now, run["run_id"]))
             return {
                 "run_id": run["run_id"], "task_id": run["task_id"], "project_id": run["project_id"],
                 "spec": _loads(run["spec"]), "version": run["version"],
@@ -577,6 +815,10 @@ class Coordinator:
             expectation = _expectation(record["spec"], result)
             conn.execute("UPDATE runs SET status = 'finished', result = ?, expectation = ? WHERE run_id = ?",
                          (_dumps(result), expectation, run_id))
+            job = conn.execute(
+                "SELECT * FROM async_jobs WHERE ref = ? AND kind = 'python_run'", (run_id,)).fetchone()
+            if job is not None and job["status"] != "finished":
+                self._complete_job(conn, job, result)
             event = {**record, "status": "finished", "result": result, "expectation": expectation}
             conn.execute("INSERT INTO events(task_id, type, content) VALUES (?, ?, ?)",
                          (run["task_id"], "run.finished", _dumps(event)))
@@ -590,6 +832,127 @@ class Coordinator:
             self._task(conn, task_id)
             return [_run_record(row) for row in conn.execute(
                 "SELECT * FROM runs WHERE task_id = ? ORDER BY seq", (task_id,))]
+
+    def record(self, body, *, agent=False):
+        if not agent:
+            raise APIError(403, "agent claim required")
+        task_id = _text(body, "task_id", identifier=True)
+        receipt = _text(body, "receipt", identifier=True)
+        entries = _required(body, "entries")
+        if not isinstance(entries, list) or not entries or len(entries) > 20:
+            raise APIError(400, "entries must be a short nonempty list")
+        with self._transaction(write=True) as conn:
+            claim = self._agent_claim(conn, body, task_id)
+            task = self._task(conn, task_id)
+            if self._project_path(task["project_id"]) is None:
+                raise APIError(409, "project log directory is not configured")
+            remembered = self._recall(conn, task_id, receipt)
+            if remembered is not None:
+                return remembered
+            written = []
+            for entry in entries:
+                written.append(self._record_entry(conn, task, claim, entry))
+            return self._remember(conn, task_id, receipt, {"records": written})
+
+    def _record_entry(self, conn, task, claim, entry):
+        if not isinstance(entry, dict):
+            raise APIError(400, "log entry must be an object")
+        kind = entry.get("kind")
+        event = entry.get("event")
+        fields = entry.get("fields", {})
+        if kind not in ("execution", "conversation") or not isinstance(event, str) or not isinstance(fields, dict):
+            raise APIError(400, "invalid log entry")
+        allowed = _WORKER_LOG_EVENTS if kind == "execution" else _CONVERSATION_EVENTS
+        if event not in allowed:
+            raise APIError(400, f"log event is not allowed: {event}")
+        if event == "batch.consumed":
+            batch_id = fields.get("batch_id")
+            if not isinstance(batch_id, str) or not batch_id:
+                raise APIError(400, "batch.consumed requires batch_id")
+            batch = conn.execute("SELECT status FROM async_batches WHERE batch_id = ? AND task_id = ?",
+                                 (batch_id, task["task_id"])).fetchone()
+            open_jobs = conn.execute(
+                "SELECT COUNT(*) AS n FROM async_jobs WHERE batch_id = ? AND status != 'finished'",
+                (batch_id,)).fetchone()["n"]
+            if batch is None or batch["status"] != "settled" or open_jobs:
+                raise APIError(409, "async batch is not settled")
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE task_id = ? AND status = 'waiting'",
+                         (task["task_id"],))
+        stamped = {**fields, "claim_id": claim["claim_id"], "worker_id": claim["worker_id"]}
+        return self._log(conn, task["project_id"], kind, task["task_id"], event, stamped)
+
+    def query(self, body, *, agent=False):
+        task_id = _text(body, "task_id", identifier=True)
+        kind = _text(body, "log")
+        if kind not in ("core", "conversation", "execution"):
+            raise APIError(400, "log must be core, conversation or execution")
+        limit = _integer(body.get("limit", 20), "limit", minimum=1)
+        if limit > 100:
+            raise APIError(400, "limit must be at most 100")
+        with self._transaction() as conn:
+            if agent:
+                self._agent_claim(conn, body, task_id)
+            task = self._task(conn, task_id)
+            project = self._project_path(task["project_id"])
+            if project is None:
+                raise APIError(409, "project log directory is not configured")
+            records = read_records(log_file(project, kind, task_id))
+            for key in ("event", "claim_id", "skill_id", "job_id", "batch_id", "turn_id"):
+                if key in body and body[key] is not None:
+                    wanted = body[key]
+                    records = [record for record in records if record.get(key) == wanted]
+            return records[-limit:]
+
+    def report(self, body, *, agent=False):
+        if not agent:
+            raise APIError(403, "agent claim required")
+        task_id = _text(body, "task_id", identifier=True)
+        objective = _text(body, "objective")
+        conclusion = _text(body, "conclusion")
+        next_step = _text(body, "next_step")
+        status_code = _integer(_required(body, "status"), "status", minimum=-1)
+        if status_code not in (-1, 0, 1):
+            raise APIError(400, "status must be -1, 0 or 1")
+        artifacts = body.get("artifacts", [])
+        if not isinstance(artifacts, list) or any(not isinstance(item, str) for item in artifacts):
+            raise APIError(400, "artifacts must be a list of strings")
+        with self._transaction(write=True) as conn:
+            claim = self._agent_claim(conn, body, task_id)
+            receipt = f"report:{claim['claim_id']}"
+            remembered = self._recall(conn, task_id, receipt)
+            if remembered is not None:
+                return remembered
+            task = self._task(conn, task_id)
+            project = self._project_path(task["project_id"])
+            if project is None:
+                raise APIError(409, "project log directory is not configured")
+            execution = read_records(log_file(project, "execution", task_id))
+            state = fold(execution, criteria=_loads(task["initial_criteria"]))
+            if state.get("skill") or state.get("waiting") or pending_batch(state, execution):
+                raise APIError(409, "skill or async batch is still open")
+            now = self._clock()
+            started = conn.execute("SELECT MIN(claimed_at) FROM agent_claims WHERE task_id = ?",
+                                   (task_id,)).fetchone()[0]
+            report = {
+                "objective": objective, "status": status_code, "conclusion": conclusion,
+                "next_step": next_step, "artifacts": artifacts, "version": state["version"],
+                "worker_id": claim["worker_id"], "claim_id": claim["claim_id"],
+                "reported_at": now, "stage_elapsed_seconds": max(0.0, now - claim["claimed_at"]),
+                "elapsed_since_first_claim_seconds": max(0.0, now - started),
+                "deliveries": state["deliveries"],
+            }
+            self._log(conn, task["project_id"], "core", task_id, "task.reported", report)
+            self._log(conn, task["project_id"], "conversation", task_id, "report",
+                      {"role": "assistant", "content": conclusion, "status": status_code,
+                       "objective": objective, "next_step": next_step})
+            self._log(conn, task["project_id"], "execution", task_id, "task.reported", report)
+            conn.execute("INSERT INTO task_reports(task_id, revision, report) VALUES (?, ?, ?)",
+                         (task_id, task["revision"] + 1, _dumps(report)))
+            conn.execute("UPDATE tasks SET status = 'done', revision = revision + 1 WHERE task_id = ?", (task_id,))
+            conn.execute("UPDATE agent_claims SET released_at = ? WHERE claim_id = ?", (now, claim["claim_id"]))
+            self._log(conn, task["project_id"], "execution", task_id, "claim.released",
+                      {"claim_id": claim["claim_id"], "worker_id": claim["worker_id"], "reason": "report"})
+            return self._remember(conn, task_id, receipt, report)
 
 
 class _Handler(BaseHTTPRequestHandler):
