@@ -73,5 +73,5 @@ Koeros 面向个人项目到中小企业项目，目标是覆盖大多数机器�
 从仓库目录运行测试：
 
 ```powershell
-python -B -m unittest discover -s . -p 'test_*.py'
+python -B -m unittest discover -s tests -p 'test_*.py'
 ```

@@ -1,11 +1,16 @@
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from coordinator import Coordinator, CoordinatorServer
 from coordinator_client import CoordinatorClient

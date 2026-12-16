@@ -7,18 +7,19 @@ import json
 import os
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import textwrap
 from threading import Thread
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from .coordinator_client import CoordinatorClient, CoordinatorHTTPError, CoordinatorTransportError
-    from .worker import Worker
-else:
-    from coordinator_client import CoordinatorClient, CoordinatorHTTPError, CoordinatorTransportError
-    from worker import Worker
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coordinator_client import CoordinatorClient, CoordinatorHTTPError, CoordinatorTransportError
+from worker import Worker
 
 
 @contextmanager

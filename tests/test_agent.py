@@ -1,11 +1,16 @@
 import json
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from agent import Agent, SKILL_POLICIES
 from coordinator_client import CoordinatorClient, CoordinatorHTTPError
@@ -60,7 +65,7 @@ class AgentTests(unittest.TestCase):
         return self.client.call("query", task_id=self.task_id, log="execution", limit=100)
 
     def test_skill_markdown_cannot_grant_extra_tools(self):
-        docs = shutil.copytree(Path(__file__).with_name("skills"), self.root / "skills")
+        docs = shutil.copytree(ROOT / "skills", self.root / "skills")
         doc = docs / "analysis/data-exploration.md"
         for content, error in [
             ("授权的工具：read_text，arbitrary_tool", "未经代码授权"),

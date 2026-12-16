@@ -68,4 +68,4 @@ Worker 未在线不能领取新作业。失联不等于运行已经停止，不�
 
 `load` 在中央配置了项目目录时还会返回 `projection`（当前 Skill、父链、等待批次）和 `conversation`。异步作业不限于 `submit_run`：同一轮可以先做同步工具再提交若干异步作业，登记后释放 Worker；整批进入终态后才重新派人接手。`runs TASK_ID` 仍查询 Python 作业的配置、要求版本、节点、状态、指标、产物和达标判断。
 
-验证：进入 `KoerosAgent` 后执行 `python -m unittest discover -s . -p "test_*.py"`。
+验证：进入 `KoerosAgent` 后执行 `python -m unittest discover -s tests -p "test_*.py"`。

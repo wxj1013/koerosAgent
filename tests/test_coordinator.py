@@ -3,14 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
 import unittest
 
-if __package__:
-    from .coordinator import Coordinator, CoordinatorServer
-else:
-    from coordinator import Coordinator, CoordinatorServer
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coordinator import Coordinator, CoordinatorServer
 
 
 class CoordinatorTest(unittest.TestCase):
