@@ -1,6 +1,12 @@
+from pathlib import Path
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from llm import make_llm
 

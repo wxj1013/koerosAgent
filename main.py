@@ -62,7 +62,8 @@ def start(config):
     options = config.orchestrator_settings()
     database = options.pop("db")
     database.parent.mkdir(parents=True, exist_ok=True)
-    coord = Coordinator(database, workers=options.pop("workers"), heartbeat_ttl=options.pop("heartbeat_ttl"))
+    coord = Coordinator(database, workers=options.pop("workers"), heartbeat_ttl=options.pop("heartbeat_ttl"),
+                        projects=options.pop("projects"))
     token = options.pop("token")
     with CoordinatorServer((options["host"], options["port"]), coord, token,
                            worker_tokens=options["worker_tokens"]) as server:

@@ -11,7 +11,7 @@ python KoerosAgent/main.py --config KoerosAgent/orchestrator.example.json
 python KoerosAgent/main.py --config KoerosAgent/worker.example.json
 ```
 
-- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `KOEROS_TOKEN`、`KOEROS_NODE_A_TOKEN` 和 `KOEROS_NODE_B_TOKEN`。三个值必须不同，默认 `heartbeat_ttl` 是 15 秒。升级时把原中央配置的 `agent` 段移到 Worker，项目目录统一使用 Worker 顶层的 `projects`。
+- **中央** `mode: orchestrator`：在 `workers` 中预配每个节点的 `worker_id`、获准项目 ID 和独立密钥的环境变量名。示例要求中央终端设置 `KOEROS_TOKEN`、`KOEROS_NODE_A_TOKEN` 和 `KOEROS_NODE_B_TOKEN`。三个值必须不同，默认 `heartbeat_ttl` 是 15 秒。升级时把原中央配置的 `agent` 段移到 Worker，项目目录统一使用 Worker 顶层的 `projects`。Agent 接手还要在中央配置 `projects`，把项目 ID 映射到协调器可见的项目目录；日志写在该目录的 `log/` 下，更换目录需要重启。
 - **Worker** `mode: worker`：填中央 `url`、自己的 `worker_id`、项目在本机的目录和可用并发 `slots`。示例的 `KOEROS_WORKER_TOKEN` **值**必须与中央为 `node-a` 设置的 `KOEROS_NODE_A_TOKEN` 相同。每个正在运行的实例使用不同的 Worker ID；`heartbeat_interval` 默认 3 秒，应明显小于中央 TTL。可用 `device` 字符串设置 CUDA 可见设备，例如 `"0"`。
 - **模型**：Worker 示例启用了 DeepSeek Agent。在 Worker 终端设置 `DEEPSEEK_API_KEY` 并安装 `openai`。删除 Worker 的 `agent` 段即可将它作为纯训练节点。
 - 默认仅监听回环地址。跨机器时可用 VPN、SSH 隧道或 TLS 反代。不要把明文 HTTP 暴露到公网，也不要把令牌值写进配置或提交到 Git。
@@ -60,8 +60,12 @@ Worker 未在线不能领取新作业。失联不等于运行已经停止，不�
 
 ## 三类记录
 
-- **实验账本**：SQLite。`runs TASK_ID` 查询配置、要求版本、节点、状态、耗时、指标、产物和达标判断。`load TASK_ID` 的 `reports` 字段包含 Worker 提交的目标、结论、下一步和计时。
-- **执行明细**：项目 `.koeros/logs/<task_id>.jsonl`，记录工具调用和事件；完整训练输出单独存放。
-- **对话历史**：SQLite；原始要求、补充、工具回执和运行摘要。Agent 重启后可按工具批次检查点或等待状态恢复。
+协调器是唯一写入者。三类日志都在项目目录的 `log/` 下，每个任务一个 JSONL：`log/core/<task_id>.jsonl`、`log/conversation/<task_id>.jsonl`、`log/execution/<task_id>.jsonl`。SQLite 只保留队列、领取、心跳和异步作业。更换项目目录就是更换上下文，需要重启进程。
 
-验证：进入 `KoerosAgent` 后执行 `python -m unittest discover -s . -p "test_*.py"`。
+- **核心日志**：回报中的目标、状态、结论、下一步、产物和计时。`load TASK_ID` 的 `reports` 仍给出这些回报。
+- **对话**：用户要求、补充、模型回复、异步批次结果和回报结论。
+- **执行明细**：每次工具调用、Skill 装卸、领取释放和异步作业提交与终态。模型默认只看到当前阶段、对话和刚结束的批次；更早的明细用 `query_logs` 按任务查询。
+
+`load` 在中央配置了项目目录时还会返回 `projection`（当前 Skill、父链、等待批次）和 `conversation`。异步作业不限于 `submit_run`：同一轮可以先做同步工具再提交若干异步作业，登记后释放 Worker；整批进入终态后才重新派人接手。`runs TASK_ID` 仍查询 Python 作业的配置、要求版本、节点、状态、指标、产物和达标判断。
+
+验证：进入 `KoerosAgent` 后执行 `python -m unittest discover -s tests -p "test_*.py"`。

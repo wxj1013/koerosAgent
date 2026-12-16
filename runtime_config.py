@@ -97,10 +97,11 @@ class RuntimeConfig:
             worker_tokens[node] = secret(item.get("token_env"))
         if len(set(worker_tokens.values()) | {token}) != len(worker_tokens) + 1:
             raise ValueError("中央密钥和各 Worker 密钥必须不同")
+        projects = self.projects(data["projects"]) if "projects" in data else None
         host = data.get("host", "127.0.0.1")
         port = number(data.get("port", 7778), "port", integer=True)
         if not isinstance(host, str) or not host or port > 65535:
             raise ValueError("无效的中央监听地址")
         return dict(host=host, port=port, token=token, workers=workers, worker_tokens=worker_tokens,
-                    db=self.path(data.get("database", "koeros.db")),
+                    projects=projects, db=self.path(data.get("database", "koeros.db")),
                     heartbeat_ttl=number(data.get("heartbeat_ttl", 15), "heartbeat_ttl"))
